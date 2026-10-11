@@ -43,6 +43,7 @@ pub struct SimPipelines {
 
 pub struct GpuContext {
     pub instance: Instance,
+    #[allow(dead_code)]
     adapter: Adapter,
     pub device: Device,
     pub queue: Queue,

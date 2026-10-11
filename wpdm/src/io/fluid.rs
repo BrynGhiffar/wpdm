@@ -11,7 +11,6 @@ use wgpu::{Surface, SurfaceConfiguration};
 use crate::io::gpu::GpuContext;
 
 #[allow(dead_code)]
-
 pub const SIMU_SIZE: u64 = 64;
 const UNIFORM_SLICE: u64 = 256;
 const UNIFORM_SLICES: u64 = 64;
@@ -269,7 +268,7 @@ impl SimState {
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
-            &pixels,
+            pixels,
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(width * 4),
