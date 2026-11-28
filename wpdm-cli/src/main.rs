@@ -42,25 +42,44 @@ impl Display for ArgTransitionOrigin {
     }
 }
 
+#[derive(clap::ValueEnum, Debug, Clone, Copy)]
+#[clap(rename_all = "kebab-case")]
+enum ArgSimMode {
+    On,
+    Off
+}
+
 #[derive(Parser)]
 struct Args {
+    /// Wallpaper image path — omitted when only toggling the sim mode.
     #[arg(short, long)]
-    image_path: String,
+    image_path: Option<String>,
     #[arg(short, long, default_value_t = ArgTransitionType::Circle)]
     transition: ArgTransitionType,
     #[arg(short, long, default_value_t = ArgTransitionOrigin::Center)]
     origin: ArgTransitionOrigin,
     #[arg(short, long, default_value_t = 30.0)]
     angle: f32,
-    /// Run the fluid sim for this wallpaper instead of a static render.
-    #[arg(long, short = 'f')]
-    sim: bool,
+    /// Global fluid-sim mode: on enables the sim for all wallpaper
+    /// changes (and bootstraps it from the current wallpapers), off
+    /// disables it. Toggle-only when --image-path is omitted.
+    #[arg(long, short = 'f', value_enum, value_name = "on|off")]
+    sim: Option<ArgSimMode>,
 }
 
 fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt().init();
     let args = Args::parse();
     let mut client = wpdm_common::WpdmClient::new()?;
+
+    if let Some(sim) = args.sim {
+        client.send(CliRequest::SimMode(matches!(sim, ArgSimMode::On)))?;
+    }
+
+    let Some(image_path) = args.image_path else {
+        // Toggle-only invocation.
+        return Ok(());
+    };
 
     let tran_type = match args.transition {
         ArgTransitionType::Circle => TransitionType::Circle,
@@ -81,12 +100,11 @@ fn main() -> anyhow::Result<()> {
     let names = monitors.into_iter().map(|mon| mon.name).collect();
 
     client.send(CliRequest::WallpaperCmd(WallpaperCmd {
-        path: args.image_path.into(),
+        path: image_path.into(),
         monitors: names,
         tran_origin,
         tran_type,
-        angle: args.angle,
-        sim: args.sim
+        angle: args.angle
     }))?;
 
     Ok(())

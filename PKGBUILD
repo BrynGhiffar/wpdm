@@ -21,6 +21,8 @@ build() {
 	echo "CARGO_VERSION: $(cargo --version)"
 	export RUSTUP_TOOLCHAIN=stable
 	export CARGO_TARGET_DIR=target
+	export RUST_FLAGS="-C target-cpu=native"
+	export RUSTFLAGS="-C target-cpu=native"
 	cargo build --frozen --release --all-features
 }
 

@@ -1,9 +1,9 @@
-use std::{num::NonZero, path::Path, sync::Arc};
+use std::{num::NonZero, sync::Arc};
 
 use wgpu::{Adapter, BindGroupLayout, Device, Instance, InstanceFlags, MemoryBudgetThresholds, Queue, RenderPipeline, Sampler, Surface, TextureView};
 use wpdm_common::TransitionType;
 
-use crate::{decode::decode_bgra, io::event::TransitionParams};
+use crate::{decode::DecodedWallpaper, io::event::TransitionParams};
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -196,7 +196,9 @@ impl GpuContext {
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: true,
-                        min_binding_size: Some(NonZero::new(64).unwrap()),
+                        // Matches the merged SimU (80 B) — transitions
+                        // fields included.
+                        min_binding_size: Some(NonZero::new(80).unwrap()),
                     },
                     count: None
                 },
@@ -218,6 +220,18 @@ impl GpuContext {
                 },
                 wgpu::BindGroupLayoutEntry {
                     binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false
+                    },
+                    count: None
+                },
+                // Tier A: the third texture slot — the `to` wallpaper in
+                // the composite's from/to/offset blend.
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Texture {
                         sample_type: wgpu::TextureSampleType::Float { filterable: true },
@@ -298,7 +312,7 @@ impl GpuContext {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Bgra8Unorm,
+            format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
@@ -341,27 +355,23 @@ impl GpuContext {
         }))?)
     }
 
-    /// Build the per-monitor GPU state for a wallpaper change: decode the
-    /// from/to source images and upload them as textures (from may be None
-    /// on first render), then create the uniform buffer and bind group.
-    /// The decoded buffers are dropped on return: write_texture stages its
-    /// own copy.
+    /// Build the per-monitor GPU state for a wallpaper change: upload the
+    /// (already decoded) from/to images as textures (from may be None on
+    /// first render), then create the uniform buffer and bind group. The
+    /// decoded buffers are dropped on return: write_texture stages its own
+    /// copy.
     pub fn create_render_state(
         &self,
         width: u32,
         height: u32,
-        from: Option<&Path>,
-        to: &Path,
+        from: Option<&DecodedWallpaper>,
+        to: &DecodedWallpaper,
         params: &TransitionParams,
     ) -> anyhow::Result<RenderState> {
-        let (to_pixels, to_w, to_h) = decode_bgra(to)?;
-        let to_view = self.upload_wallpaper(&to_pixels, to_w, to_h, Some("to"))?;
+        let to_view = self.upload_wallpaper(&to.pixels, to.width, to.height, Some("to"))?;
 
         let (from_view, has_from) = match from {
-            Some(path) => {
-                let (pixels, w, h) = decode_bgra(path)?;
-                (self.upload_wallpaper(&pixels, w, h, Some("from"))?, 1)
-            }
+            Some(img) => (self.upload_wallpaper(&img.pixels, img.width, img.height, Some("from"))?, 1),
             None => (self.dummy_view.clone(), 0),
         };
 
@@ -443,7 +453,7 @@ impl GpuContext {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Bgra8Unorm,
+            format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });

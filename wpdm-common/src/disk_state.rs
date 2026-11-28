@@ -7,12 +7,28 @@ use crate::config::{self, config_dir, config_path};
 
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct DiskState {
-    pub curr_wp: HashMap<String, PathBuf>
+    pub curr_wp: HashMap<String, PathBuf>,
+    /// Global fluid-sim toggle. Persisted so the chosen mode survives
+    /// daemon restarts; `#[serde(default)]` keeps older config files
+    /// loading (defaulting to off).
+    #[serde(default)]
+    pub sim: bool
 }
 
 impl DiskState {
     fn empty() -> Self {
-        Self { curr_wp: HashMap::new() } 
+        Self { curr_wp: HashMap::new(), sim: false }
+    }
+
+    pub fn get_sim_mode() -> bool {
+        Self::load().sim
+    }
+
+    pub fn set_sim_mode(sim: bool) -> anyhow::Result<()> {
+        let mut ds = Self::load();
+        ds.sim = sim;
+        ds.try_save()?;
+        Ok(())
     }
 
     pub fn try_load() -> anyhow::Result<Self> {

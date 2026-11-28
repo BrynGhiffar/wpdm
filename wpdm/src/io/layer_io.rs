@@ -1,4 +1,4 @@
-use std::{collections::VecDeque, ptr::NonNull};
+use std::{collections::{HashMap, VecDeque}, ptr::NonNull};
 
 use anyhow::Context;
 use raw_window_handle::{RawDisplayHandle, RawWindowHandle, WaylandDisplayHandle, WaylandWindowHandle};
@@ -9,12 +9,12 @@ use smithay_client_toolkit::{
 use wayland_client::{
     Connection, EventQueue, Proxy, QueueHandle, globals::registry_queue_init, protocol::{wl_keyboard::WlKeyboard, wl_output::{Transform, WlOutput}, wl_pointer::WlPointer, wl_seat::WlSeat, wl_surface::WlSurface}
 };
-use wpdm_common::{TransitionType, WpdmMonitor, WpdmMonitors};
+use wpdm_common::{TransitionOrigin, TransitionType, WpdmMonitor, WpdmMonitors};
 
 use crate::{
-    decode::decode_bgra,
+    decode::{DecodedWallpaper, decode_wallpaper},
     io::{
-        event::{StartTransitionReq, WpdmIoEvent, WpdmIoOutputEvent, WpdmIoRenderEvent, WpdmIoRenderRequest, WpdmOutputInfo},
+        event::{MonitorTransition, StartTransitionReq, TransitionParams, WpdmIoEvent, WpdmIoOutputEvent, WpdmIoRenderEvent, WpdmIoRenderRequest, WpdmOutputInfo},
         fluid::{SimState, Splat},
         gpu::{GpuContext, RenderState}
     }
@@ -33,7 +33,10 @@ pub struct WpdmOutput {
     pub height: i32,
     pub configured: bool,
     pub render: Option<RenderState>,
-    pub sim: Option<SimState>
+    pub sim: Option<SimState>,
+    /// Frame-gap instrumentation (throttle diagnostics): the last time a
+    /// frame callback fired for this output.
+    pub last_frame_callback: Option<std::time::Instant>
 }
 
 impl WpdmOutput {
@@ -85,105 +88,162 @@ impl WpdmLayerIO {
     }
 
     pub fn start_transition(&mut self, StartTransitionReq {
-        oi,
-        from,
+        monitors,
         to,
-        anim,
         sim
     }: StartTransitionReq) -> anyhow::Result<()> {
         let gpu = &self.gpu_context;
-        let Some(idx) = self.outputs.iter().position(|out| out.name == oi.name) else {
-            tracing::error!("Cannot start transition: output {} not found", oi.name);
-            return Ok(());
-        };
-
-        let (pixels, width, height) = match decode_bgra(&to) {
-            Ok(result) => result,
-            Err(err) => {
-                tracing::error!("Failed to decode wallpaper {to:?}: {err}");
+        // Decode the batch wallpapers: `to` once, each distinct `from`
+        // once — the decodes run concurrently in scoped threads, so the
+        // wall time is the slowest decode instead of the sum of all of
+        // them. The distinct paths are cloned so the whole `monitors` vec
+        // moves freely afterwards.
+        let mut distinct_froms: Vec<std::path::PathBuf> = vec![];
+        for from in monitors.iter().filter_map(|m| m.from.as_deref()) {
+            if !distinct_froms.contains(&from.to_path_buf()) {
+                distinct_froms.push(from.to_path_buf());
+            }
+        }
+        let (to_res, from_res) = std::thread::scope(|s| {
+            let to_handle = s.spawn(|| decode_wallpaper(&to));
+            let mut from_handles = vec![];
+            for path in &distinct_froms {
+                from_handles.push((path, s.spawn(move || decode_wallpaper(path))));
+            }
+            let to_res = to_handle.join();
+            let mut from_res = vec![];
+            for (path, handle) in from_handles {
+                from_res.push((path, handle.join()));
+            }
+            (to_res, from_res)
+        });
+        let decoded_to = match to_res {
+            Ok(Ok(decoded)) => decoded,
+            Ok(Err(err)) => {
+                tracing::error!("Failed to decode wallpaper {to:?}: {err:?}");
                 return Ok(());
             }
+            Err(panic) => anyhow::bail!("decode thread panicked: {panic:?}"),
         };
-
-        let output = self.outputs.get_mut(idx).unwrap();
-        if !output.configured {
-            tracing::error!("Cannot start transition on unconfigured output {}", oi.name);
-            return Ok(());
+        let mut from_by_path: HashMap<std::path::PathBuf, DecodedWallpaper> = HashMap::new();
+        for (path, result) in from_res {
+            match result {
+                Ok(Ok(decoded)) => { from_by_path.insert(path.to_path_buf(), decoded); }
+                Ok(Err(err)) => tracing::error!("Failed to decode wallpaper {path:?}: {err}"),
+                Err(panic) => tracing::error!("decode thread panicked: {panic:?}"),
+            }
         }
-        let Some(surf) = output.surface.as_ref() else {
-            tracing::error!("Cannot start transition: no wgpu surface for output {}", oi.name);
-            return Ok(());
-        };
-        let Some(config) = output.surface_config.as_ref() else {
-            tracing::error!("Cannot start transition: no surface config for output {}", oi.name);
-            return Ok(());
-        };
 
-        if sim {
-            // Fluid sim mode: the sim drives every presented frame and
-            // transitions are hard cuts; the animated mask would need a
-            // second wallpaper composite, so we decline it for now.
-            if !matches!(anim.tran_type, TransitionType::None) {
-                tracing::warn!("sim mode runs hard cuts; ignoring transition type for output {}", oi.name);
+        for MonitorTransition { oi, from, anim } in monitors {
+            let Some(idx) = self.outputs.iter().position(|out| out.name == oi.name) else {
+                tracing::error!("Cannot start transition: output {} not found", oi.name);
+                continue;
+            };
+
+            // Only decodes that failed land as missing memo entries — the
+            // outputs depending on them get skipped with the same
+            // per-monitor semantics as before (None `from` is legitimate:
+            // first renders use the dummy).
+            if let Some(path) = from.as_deref() && !from_by_path.contains_key(path) {
+                continue;
             }
 
-            let sim_state = output.sim.get_or_insert_with(|| {
-                tracing::info!("Initializing fluid sim on output {}", oi.name);
-                SimState::new(gpu, (oi.width as u32, oi.height as u32))
-            });
-            if let Err(err) = sim_state.set_wallpaper(gpu, &pixels, width, height) {
-                tracing::error!("Failed to upload wallpaper on output {}: {err}", oi.name);
-                return Ok(());
+            let output = self.outputs.get_mut(idx).unwrap();
+            if !output.configured {
+                tracing::error!("Cannot start transition on unconfigured output {}", oi.name);
+                continue;
+            }
+            let Some(surf) = output.surface.as_ref() else {
+                tracing::error!("Cannot start transition: no wgpu surface for output {}", oi.name);
+                continue;
+            };
+            let Some(config) = output.surface_config.as_ref() else {
+                tracing::error!("Cannot start transition: no surface config for output {}", oi.name);
+                continue;
+            };
+
+            if sim {
+                // Fluid sim mode (tier A): the sim drives every presented
+                // frame and mask transitions blend both wallpapers through
+                // the shared offset field. The transition's `from` is not
+                // decoded here — the sim promotes its outgoing resident
+                // view, which is exactly the image it last composited.
+                let animated_transition = !matches!(anim.tran_type, TransitionType::None);
+
+                let sim_state = output.sim.get_or_insert_with(|| {
+                    tracing::info!("Initializing fluid sim on output {}", oi.name);
+                    SimState::new(gpu, (oi.width as u32, oi.height as u32))
+                });
+
+                if let Err(err) = sim_state.set_wallpaper(gpu, &decoded_to.pixels, decoded_to.width, decoded_to.height, animated_transition) {
+                    tracing::error!("Failed to upload wallpaper on output {}: {err}", oi.name);
+                    continue;
+                }
+
+                // Arm the loop: the frame request must precede the commit,
+                // and the transition's own first frame is the commit that
+                // arms it.
+                let wls = output.layer.wl_surface();
+                wls.frame(&self.qh, wls.clone());
+                sim_state.wake();
+
+                let progress = if animated_transition { 0.0 } else { 1.0 };
+                if let Err(err) = sim_state.render_sim_frame(gpu, surf, config, &anim, progress) {
+                    tracing::error!("Failed to render sim frame on output {}: {err}", oi.name);
+                    continue;
+                }
+                tracing::info!("Sim wallpaper set on output {}", oi.name);
+                continue;
             }
 
-            // Arm the loop: the frame request must precede the commit, and
-            // the present inside render_frame is the commit that arms it.
-            let wls = output.layer.wl_surface();
-            wls.frame(&self.qh, wls.clone());
-            sim_state.wake();
-
-            if let Err(err) = sim_state.render_frame(gpu, surf, config) {
-                tracing::error!("Failed to render sim frame on output {}: {err}", oi.name);
-                return Ok(());
+            // Static path: tear the fluid sim down if it was running (the
+            // fields and wallpaper texture free back once the pending loop
+            // callback — if any — has been consumed).
+            if output.sim.take().is_some() {
+                tracing::info!("Stopping fluid sim on output {}", oi.name);
             }
-            tracing::info!("Sim wallpaper set on output {}", oi.name);
-            return Ok(());
-        }
 
-        // Static path: tear the fluid sim down if it was running (the
-        // fields and wallpaper texture free back once the pending loop
-        // callback — if any — has been consumed).
-        if output.sim.take().is_some() {
-            tracing::info!("Stopping fluid sim on output {}", oi.name);
-        }
+            // Move ownership of the front ping view only; the other side
+            // resolves via memo.
+            let from_dec = from.as_deref().and_then(|p| from_by_path.get(p));
 
-        let state = match gpu.create_render_state(oi.width as u32, oi.height as u32, from.as_deref(), &to, &anim) {
-            Ok(state) => state,
-            Err(err) => {
-                tracing::error!("Failed to create render state for output {}: {err}", oi.name);
-                return Ok(());
+            let state = match gpu.create_render_state(
+                oi.width as u32,
+                oi.height as u32,
+                from_dec,
+                &decoded_to,
+                &anim
+            ) {
+                Ok(state) => state,
+                Err(err) => {
+                    tracing::error!("Failed to create render state for output {}: {err}", oi.name);
+                    continue;
+                }
+            };
+            let animated = !matches!(anim.tran_type, TransitionType::None);
+
+            // For animated transitions, request the first frame callback
+            // before presenting: the present commits the surface and arms
+            // the callback.
+            if animated {
+                output.layer.wl_surface().frame(&self.qh, output.layer.wl_surface().clone());
             }
-        };
-        let animated = !matches!(anim.tran_type, TransitionType::None);
 
-        // For animated transitions, request the first frame callback before
-        // presenting: the present commits the surface and arms the callback.
-        if animated {
-            output.layer.wl_surface().frame(&self.qh, output.layer.wl_surface().clone());
+            if let Err(err) = gpu.present_frame(surf, &state, config) {
+                tracing::error!("Failed to present frame for output {}: {err}", oi.name);
+                continue;
+            }
+
+            // Hard cuts have nothing left to animate: don't keep the
+            // render state (two full-resolution textures) alive in the
+            // idle daemon. The swapchain keeps showing the presented
+            // frame.
+            if animated {
+                self.outputs[idx].render = Some(state);
+            }
+            tracing::info!("Rendered wallpaper on output {}", oi.name);
         }
 
-        if let Err(err) = gpu.present_frame(surf, &state, config) {
-            tracing::error!("Failed to present frame for output {}: {err}", oi.name);
-            return Ok(());
-        }
-
-        // Hard cuts have nothing left to animate: don't keep the render
-        // state (two full-resolution textures) alive in the idle daemon.
-        // The swapchain keeps showing the presented frame.
-        if animated {
-            self.outputs[idx].render = Some(state);
-        }
-        tracing::info!("Rendered wallpaper on output {}", oi.name);
         Ok(())
     }
 
@@ -198,7 +258,7 @@ impl WpdmLayerIO {
             tracing::error!("Cannot render: output {} not found", oi.name);
             return Ok(());
         };
-        let output = &self.outputs[idx];
+        let output = self.outputs.get_mut(idx).unwrap();
         if !output.configured {
             tracing::error!("output needs to be configured before rendered");
             return Ok(());
@@ -209,27 +269,98 @@ impl WpdmLayerIO {
         let Some(config) = output.surface_config.as_ref() else {
             return Ok(());
         };
-        let Some(state) = output.render.as_ref() else {
-            tracing::error!("Cannot render: no render state for output {}", oi.name);
+
+        // Fluid-sim outputs: run the merged chain — splats + field
+        // advection + transition-blended composite — and arm the next
+        // callback if the transitions or the sim's settle window continue.
+        let Some(sim) = output.sim.as_mut() else {
+            // Static renderer path (sim off): requires a RenderState, which
+            // exists only while an animated transition is live.
+            let Some(state) = output.render.as_ref() else {
+                tracing::error!("Cannot render: no render state for output {}", oi.name);
+                return Ok(());
+            };
+
+            gpu.update_uniform(state, &params, progress, oi.width as u32, oi.height as u32);
+            // Request the next callback before presenting: the present commits
+            // the surface and arms the callback.
+            if render_next {
+                let wls = output.layer.wl_surface();
+                wls.frame(&self.qh, wls.clone());
+            }
+            if let Err(err) = gpu.present_frame(surf, state, config) {
+                tracing::error!("Failed to present frame for output {}: {err}", oi.name);
+                return Ok(());
+            }
+            if progress >= 1.0 {
+                // Transition complete: the swapchain keeps showing the final
+                // frame, so drop the render state (two full-resolution
+                // textures per monitor) instead of holding it in the idle
+                // daemon. The next wallpaper change re-uploads anyway.
+                self.outputs[idx].render = None;
+            }
             return Ok(());
         };
 
-        gpu.update_uniform(state, &params, progress, oi.width as u32, oi.height as u32);
-        // Request the next callback before presenting: the present commits
-        // the surface and arms the callback.
-        if render_next {
-            output.layer.wl_surface().frame(&self.qh, output.layer.wl_surface().clone());
+        // Arm before presenting (the present arms it), if the loop should
+        // continue: the manager's transitions extend the loop, as does the
+        // sim's own settle window.
+        if render_next || sim.active() {
+            let wls = output.layer.wl_surface();
+            wls.frame(&self.qh, wls.clone());
         }
-        if let Err(err) = gpu.present_frame(surf, state, config) {
-            tracing::error!("Failed to present frame for output {}: {err}", oi.name);
+        if let Err(err) = sim.render_sim_frame(gpu, surf, config, &params, progress) {
+            tracing::error!("Failed to render sim frame on output {}: {err}", oi.name);
+        }
+        Ok(())
+    }
+
+    /// A frame with no transition running (app-driven after the manager
+    /// drained). For sim outputs this is a pure sim frame — splats, field
+    /// advection, composite — with its settle bookkeeping; other renderers
+    /// no-op.
+    pub fn sim_frame(&mut self, oi: WpdmOutputInfo) -> anyhow::Result<()> {
+        let Some(idx) = self.outputs.iter().position(|out| out.name == oi.name) else {
+            return Ok(());
+        };
+        // Copy the frame inputs out while `sim` holds the mutable borrow.
+        let (sim, wls, surf, config, w, h) = {
+            let output = self.outputs.get_mut(idx).unwrap();
+            (
+                // `Option::as_mut` on the entry: the sim is required here —
+                // static outputs never receive SimFrame requests... except
+                // one stray callback after their loop stops, which no-ops.
+                match output.sim.as_mut() {
+                    Some(sim) => sim,
+                    None => return Ok(()),
+                },
+                output.layer.wl_surface().clone(),
+                output.surface.as_ref().map(|s| s as &wgpu::Surface),
+                output.surface_config.clone(),
+                output.width,
+                output.height,
+            )
+        };
+        if sim.is_sleeping() && !sim.active() {
             return Ok(());
         }
-        if progress >= 1.0 {
-            // Transition complete: the swapchain keeps showing the final
-            // frame, so drop the render state (two full-resolution
-            // textures per monitor) instead of holding it in the idle
-            // daemon. The next wallpaper change re-uploads anyway.
-            self.outputs[idx].render = None;
+
+        let params = TransitionParams::new(
+            TransitionType::None,
+            TransitionOrigin::Center,
+            0.0,
+            w as u32,
+            h as u32
+        );
+
+        if sim.active() {
+            wls.frame(&self.qh, wls.clone());
+        }
+
+        if let (Some(surf), Some(config)) = (surf, config.as_ref())  &&
+            let Err(err) = sim.render_sim_frame(&self.gpu_context, surf, config, &params, 1.0)
+        {
+            tracing::error!("Failed to render sim frame on output {}: {err}", oi.name);
         }
         Ok(())
     }
@@ -276,39 +407,40 @@ impl CompositorHandler for WpdmLayerIO {
     fn frame(
         &mut self,
         _conn: &Connection,
-        qh: &QueueHandle<Self>,
+        _qh: &QueueHandle<Self>,
         surface: &WlSurface,
         _time: u32,
     ) {
+        // All outputs defer to the app: the transition manager decides
+        // per-output whether this frame is a mask-blended transition step
+        // (Render request) or a pure renderer frame (SimFrame request for
+        // sim outputs; a no-op elsewhere). The renderer arms the *next*
+        // callback itself, so the loop lives/disposes through ownership of
+        // its own requests.
         let Some(idx) = self.outputs.iter().position(|out| out.layer.wl_surface() == surface) else {
             tracing::error!("LOST_FRAME: Cannot render frame on uninitialized output");
             return;
         };
-        let output = &mut self.outputs[idx];
+        let output = self.outputs.get_mut(idx).unwrap();
 
-        // Fluid sim outputs render inline: splats + pass chain + composite,
-        // all in one encoder, then present. The previous frame requested
-        // the callback; when the sim settles it stops requesting and the
-        // loop ends here.
-        if let Some(sim) = output.sim.as_mut() {
-            if sim.active() {
-                let wls = output.layer.wl_surface();
-                wls.frame(qh, wls.clone());
+        // Throttle diagnostics: if the compositor's callback cadence slips
+        // well past a vblank while sim/transition work is live, the gap
+        // names the side that's starving (compositor feed vs our GPU work).
+        let now = std::time::Instant::now();
+        match output.last_frame_callback.replace(now) {
+            Some(last) if (now - last) > std::time::Duration::from_millis(25) => {
+                tracing::warn!(
+                    "FRAME GAP on {}: {:?} — compositor callback cadence slipped",
+                    output.name,
+                    now - last
+                );
             }
-            let Some(surf) = output.surface.as_ref() else {
-                return;
-            };
-            let Some(config) = output.surface_config.as_ref() else {
-                return;
-            };
-            if let Err(err) = sim.render_frame(&self.gpu_context, surf, config) {
-                tracing::error!("sim frame failed on {}: {err}", output.name);
-            }
-            return;
+            _ => {}
         }
 
+        let oi = output.to_oi();
         self.io_queue
-            .push_back(WpdmIoEvent::Render(WpdmIoRenderEvent { oi: output.to_oi() }));
+            .push_back(WpdmIoEvent::Render(WpdmIoRenderEvent { oi }));
     }
 
     fn scale_factor_changed(
@@ -407,7 +539,8 @@ impl OutputHandler for WpdmLayerIO {
             surface: Some(surface),
             surface_config: None,
             render: None,
-            sim: None
+            sim: None,
+            last_frame_callback: None
         };
 
         let oi = output.to_oi();
@@ -472,11 +605,24 @@ impl LayerShellHandler for WpdmLayerIO {
                 alpha_mode: wgpu::CompositeAlphaMode::Opaque,
                 width: oi.width as u32,
                 height: oi.height as u32,
-                // Fifo + latency 1: one full-resolution buffer less than
-                // Mailbox, worth 30 MB+ per 4K output. Frame pacing comes
-                // from wl_surface.frame callbacks anyway.
-                desired_maximum_frame_latency: 1,
-                present_mode: wgpu::PresentMode::Fifo,
+                // Fifo, latency 2: latency 1 forced every acquire to block
+                // until the compositor's scanout released the previous
+                // buffer — with multiple outputs presenting serially, that
+                // coupled the loop to the vblank clock and collapsed the
+                // cadence to 2-3 vblanks/frame. Latency 2 hands back one
+                // in-flight buffer (~8 MB per 1080p output) and decouples
+                // the CPU loop from scanout timing.
+                // Throttle A/B: identical acquire waits across Fifo
+                // latency 1/2/3 say the swapchain depth is NOT the lever —
+                // the wait is phase-locked to each output's vblank (per-
+                // output constant: ~12ms DP-3, ~16ms HDMI) which points at
+                // present-queue / flip-retirement semantics on the driver
+                // side (RADV POLARIS10). Mailbox is the discriminator: if
+                // the acquire waits vanish, it was Fifo present-queue; if
+                // they persist, it's buffer-release/flip retirement and
+                // the fix is architectural, not config.
+                desired_maximum_frame_latency: 3,
+                present_mode: wgpu::PresentMode::Mailbox,
                 color_space: wgpu::SurfaceColorSpace::Auto
             };
             // Keep the config around so the render path can recover from an

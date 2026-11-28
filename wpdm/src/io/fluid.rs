@@ -8,10 +8,16 @@ use std::{collections::VecDeque, num::NonZero, time::{Duration, Instant}};
 
 use wgpu::{Surface, SurfaceConfiguration};
 
-use crate::io::gpu::GpuContext;
+use crate::{io::event::TransitionParams, io::gpu::GpuContext};
+use wpdm_common::TransitionType;
 
 #[allow(dead_code)]
-pub const SIMU_SIZE: u64 = 64;
+pub const SIMU_SIZE: u64 = 80;
+
+// Compile-time self-check: the Rust layout of SimU must match what the
+// WGSL module computes for its uniform block (validate offline via
+// wgslcheck — the pair has diverged once per language-alignment rule).
+const _: () = assert!(std::mem::size_of::<SimU>() == SIMU_SIZE as usize);
 const UNIFORM_SLICE: u64 = 256;
 const UNIFORM_SLICES: u64 = 64;
 
@@ -24,27 +30,33 @@ const CURL_STRENGTH: f32 = 30.0;
 const SPLAT_FORCE: f32 = 15.0;
 const SPLAT_RADIUS: f32 = 0.0025; // config.SPLAT_RADIUS (0.25) / 100
 const OFFSET_FORCE: f32 = 1.0;
-const SPLATS_PER_FRAME: usize = 12;
 const PENDING_CAP: usize = 96;
 const SIM_DIVISOR: u32 = 8;
 const OFFSET_DIVISOR: u32 = 4;
 
-pub const SETTLE_TIME: Duration = Duration::from_secs(10);
+pub const SETTLE_TIME: Duration = Duration::from_secs(15);
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct SimU {
+    // Order must mirror fluid.wgsl byte-for-byte: vec2s first (they carry
+    // alignment 8 in WGSL but 4 in Rust), then scalars — zero implicit
+    // padding in either language, 80 B total.
     pub texel: [f32; 2],
     pub resolution: [f32; 2],
+    pub splat_pos: [f32; 2],
+    pub splat_duv: [f32; 2],
+    pub origin: [f32; 2],
     pub dt: f32,
     pub dissipation: f32,
     pub curl: f32,
     pub pressure: f32,
-    pub splat_pos: [f32; 2],
-    pub splat_duv: [f32; 2],
     pub splat_aspect: f32,
     pub splat_radius: f32,
-    pub pad: [f32; 2],
+    pub progress: f32,
+    pub angle: f32,
+    pub effect: u32,
+    pub has_from: u32,
 }
 
 #[derive(Debug)]
@@ -76,7 +88,13 @@ pub struct SimState {
     curl: wgpu::TextureView,
     divergence: wgpu::TextureView,
     off: Ping,
+    /// The composited (current/new) wallpaper — the `to` side of the sim
+    /// composite.
     wallpaper: wgpu::TextureView,
+    /// The previous wallpaper, parked here for the duration of a
+    /// transition (tier A): both sides sample through the shared offset
+    /// field. Dropped when the transition settles.
+    from: Option<wgpu::TextureView>,
     last_frame: Option<Instant>,
     settle_at: Instant,
     sleeping: bool,
@@ -91,7 +109,7 @@ fn run_pass(
     cursor: &mut u32,
     pipeline: &wgpu::RenderPipeline,
     target: &wgpu::TextureView,
-    ins: [&wgpu::TextureView; 2],
+    ins: [&wgpu::TextureView; 3],
     u: SimU,
 ) {
     let slice = *cursor;
@@ -118,6 +136,7 @@ fn run_pass(
             wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&gpu.sampler) },
             wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(ins[0]) },
             wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(ins[1]) },
+            wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(ins[2]) },
         ],
     });
 
@@ -208,9 +227,13 @@ fn splat_pass(
         splat_duv: [splat.dxy[0] * strength, splat.dxy[1] * strength],
         splat_aspect: screen[0] / screen[1],
         splat_radius: radius,
-        pad: [0.0, 0.0],
+        progress: 1.0,
+        effect: 0,
+        has_from: 0,
+        origin: [0.0, 0.0],
+        angle: 0.0,
     };
-    run_pass(gpu, encoder, uniforms, cursor, pipeline, field.back(), [field.front(), &gpu.dummy_view], u);
+    run_pass(gpu, encoder, uniforms, cursor, pipeline, field.back(), [field.front(), &gpu.dummy_view, &gpu.dummy_view], u);
     field.flip();
 }
 
@@ -242,6 +265,7 @@ impl SimState {
             divergence: field_view(gpu, sim.0, sim.1, "sim_divergence", wgpu::TextureFormat::R16Float),
             off: Ping { a: field_view(gpu, off_dim.0, off_dim.1, "sim_offset_a", wgpu::TextureFormat::Rg16Float), b: field_view(gpu, off_dim.0, off_dim.1, "sim_offset_b", wgpu::TextureFormat::Rg16Float) },
             wallpaper: gpu.dummy_view.clone(),
+            from: None,
             last_frame: None,
             settle_at: Instant::now() + SETTLE_TIME,
             sleeping: true,
@@ -249,15 +273,18 @@ impl SimState {
         }
     }
 
-    /// Decode and replace the composited wallpaper texture.
-    pub fn set_wallpaper(&mut self, gpu: &GpuContext, pixels: &[u8], width: u32, height: u32) -> anyhow::Result<()> {
+    /// Decode-and-upload replacement of the composited wallpaper texture.
+    /// The *previous* view moves into `from` (tier A: during a transition,
+    /// both wallpapers sample through the shared offset field, and `from`
+    /// is exactly what was on screen).
+    pub fn set_wallpaper(&mut self, gpu: &GpuContext, pixels: &[u8], width: u32, height: u32, promote_previous: bool) -> anyhow::Result<()> {
         let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("sim_wallpaper"),
             size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Bgra8Unorm,
+            format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
@@ -276,7 +303,11 @@ impl SimState {
             },
             wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
         );
-        self.wallpaper = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let previous = std::mem::replace(
+            &mut self.wallpaper,
+            texture.create_view(&wgpu::TextureViewDescriptor::default()),
+        );
+        self.from = if promote_previous { Some(previous) } else { None };
         Ok(())
     }
 
@@ -297,16 +328,29 @@ impl SimState {
         self.settle_at = Instant::now() + SETTLE_TIME;
     }
 
-    /// Run one sim frame: splats, the pass chain, composite into the
-    /// swapchain. Returns whether the loop should keep running — the caller
-    /// must have requested the frame callback before calling this (the
-    /// present below is what arms it).
-    pub fn render_frame(
+    fn reset_settle(&mut self) {
+        self.settle_at = Instant::now() + SETTLE_TIME;
+    }
+
+    fn composite_from_view(&self) -> wgpu::TextureView {
+        self.from
+            .as_ref()
+            .unwrap_or(&self.wallpaper)
+            .clone()
+    }    /// Run one sim frame: splats, the pass chain, composite into the
+    /// swapchain. The composite carries the transition state — pure-sim
+    /// frames pass `progress: 1.0` so the wallpaper shows through the
+    /// offset field alone. Returns whether the frame loop should keep
+    /// running. The caller must have requested the frame callback before
+    /// calling this when it wants the loop armed (the present arms it).
+    pub fn render_sim_frame(
         &mut self,
         gpu: &GpuContext,
         surf: &Surface,
         config: &SurfaceConfiguration,
-    ) -> anyhow::Result<()> {
+        params: &TransitionParams,
+        progress: f32,
+    ) -> anyhow::Result<bool> {
         let now = Instant::now();
         let dt = self
             .last_frame
@@ -314,6 +358,21 @@ impl SimState {
             .min(1.0 / 60.0);
         self.last_frame = Some(now);
 
+        // A transitioning frame keeps the sim notionally awake: settle
+        // must never fire mid-transition.
+        let transitioning = (0.0..1.0).contains(&progress) 
+            && !matches!(params.tran_type, TransitionType::None);
+        if transitioning {
+            self.reset_settle();
+        }
+
+        let settled = !transitioning && now >= self.settle_at;
+
+        // Throttle instrumentation: split the frame cost into the
+        // *acquire wait* (compositor-side buffer release, Fifo latency-1
+        // coupling) and the *chain* (encoder + GPU work). Whichever log
+        // fires names the throttle.
+        let acquire_start = Instant::now();
         let frame = match surf.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(frame) => frame,
             wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
@@ -323,19 +382,24 @@ impl SimState {
             wgpu::CurrentSurfaceTexture::Outdated => {
                 surf.configure(&gpu.device, config);
                 tracing::warn!("sim surface outdated, reconfigured; skipping frame");
-                return Ok(());
+                return Ok(true);
             }
             wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
-                return Ok(());
+                return Ok(true);
             }
             other => anyhow::bail!("sim acquire failed: {other:?}"),
         };
+        let acquire = acquire_start.elapsed();
+        if acquire > std::time::Duration::from_millis(2) {
+            tracing::info!("sim acquire wait: {:?} (compositor buffer-release coupling)", acquire);
+        }
+        let chain_start = Instant::now();
         let target = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
         let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("sim_encoder"),
         });
 
-        if now >= self.settle_at {
+        if settled {
             // Settled: near-zero offsets are not exactly zero, so clear every
             // field and present the pristine composite, then stop the loop.
             // A pointer splat wakes the sim again.
@@ -348,50 +412,74 @@ impl SimState {
             for view in views {
                 clear_view(&mut encoder, view);
             }
-            run_pass(gpu, &mut encoder, &self.uniforms, &mut 0, &gpu.sim_pipelines.composite, &target, [self.off.front(), &self.wallpaper], self.base_uniform(0.0));
+            self.from = None;
+            let u = self.composite_uniform(0.0, params, 1.0);
+            let from_view = self.composite_from_view();
+            run_pass(gpu, &mut encoder, &self.uniforms, &mut 0, &gpu.sim_pipelines.composite, &target, [self.off.front(), &from_view, &self.wallpaper], u);
             gpu.queue.submit(Some(encoder.finish()));
             gpu.queue.present(frame);
+            gpu.maintain();
             self.sleeping = true;
-            return Ok(());
+            return Ok(false);
         }
 
         let mut cursor: u32 = 0;
 
-        // splats: velocity + offset injection per pending pointer event
-        for _ in 0..SPLATS_PER_FRAME {
-            let Some(splat) = self.pending.pop_front() else { break };
-            splat_pass(gpu, &mut encoder, &self.uniforms, &mut cursor, &gpu.sim_pipelines.splat, &mut self.vel, &splat, SPLAT_FORCE, SPLAT_RADIUS, self.screen);
-            splat_pass(gpu, &mut encoder, &self.uniforms, &mut cursor, &gpu.sim_pipelines.splat, &mut self.off, &splat, OFFSET_FORCE, SPLAT_RADIUS, self.screen);
+        // Coalesce all pending splats into ONE impulse: gaussian splat
+        // superposition is linear in the deltas and pointer events within
+        // a frame are spatially adjacent, so a summed-delta splat at the
+        // cursor's end position is visually equivalent — and caps the
+        // splat cost at two passes per frame regardless of pointer rate.
+        // Pre-fix this ran up to 24 extra passes/frame and only drained
+        // 12 of the queued splats, leaving the rest seconds behind the
+        // cursor.
+        let (mut merged_dxy, mut merged_pos, mut has) = ([0.0f32; 2], None, false);
+        while let Some(splat) = self.pending.pop_front() {
+            merged_dxy[0] += splat.dxy[0];
+            merged_dxy[1] += splat.dxy[1];
+            merged_pos = Some(splat.pos);
+            has = true;
+        }
+        if has {
+            let merged = Splat { pos: merged_pos.unwrap(), dxy: merged_dxy };
+            splat_pass(gpu, &mut encoder, &self.uniforms, &mut cursor, &gpu.sim_pipelines.splat, &mut self.vel, &merged, SPLAT_FORCE, SPLAT_RADIUS, self.screen);
+            splat_pass(gpu, &mut encoder, &self.uniforms, &mut cursor, &gpu.sim_pipelines.splat, &mut self.off, &merged, OFFSET_FORCE, SPLAT_RADIUS, self.screen);
         }
 
-        let u = self.base_uniform(dt);
-        run_pass(gpu, &mut encoder, &self.uniforms, &mut cursor, &gpu.sim_pipelines.curl, &self.curl, [self.vel.front(), &gpu.dummy_view], u);
-        run_pass(gpu, &mut encoder, &self.uniforms, &mut cursor, &gpu.sim_pipelines.vorticity, self.vel.back(), [self.vel.front(), &self.curl], u);
+        let u = self.composite_uniform(dt, params, progress);
+        run_pass(gpu, &mut encoder, &self.uniforms, &mut cursor, &gpu.sim_pipelines.curl, &self.curl, [self.vel.front(), &gpu.dummy_view, &gpu.dummy_view], u);
+        run_pass(gpu, &mut encoder, &self.uniforms, &mut cursor, &gpu.sim_pipelines.vorticity, self.vel.back(), [self.vel.front(), &self.curl, &gpu.dummy_view], u);
         self.vel.flip();
-        run_pass(gpu, &mut encoder, &self.uniforms, &mut cursor, &gpu.sim_pipelines.divergence, &self.divergence, [self.vel.front(), &gpu.dummy_view], u);
-        run_pass(gpu, &mut encoder, &self.uniforms, &mut cursor, &gpu.sim_pipelines.bias, self.pressure.back(), [self.pressure.front(), &gpu.dummy_view], u);
+        run_pass(gpu, &mut encoder, &self.uniforms, &mut cursor, &gpu.sim_pipelines.divergence, &self.divergence, [self.vel.front(), &gpu.dummy_view, &gpu.dummy_view], u);
+        run_pass(gpu, &mut encoder, &self.uniforms, &mut cursor, &gpu.sim_pipelines.bias, self.pressure.back(), [self.pressure.front(), &gpu.dummy_view, &gpu.dummy_view], u);
         self.pressure.flip();
         for _ in 0..PRESSURE_ITERATIONS {
-            run_pass(gpu, &mut encoder, &self.uniforms, &mut cursor, &gpu.sim_pipelines.jacobi, self.pressure.back(), [self.pressure.front(), &self.divergence], u);
+            run_pass(gpu, &mut encoder, &self.uniforms, &mut cursor, &gpu.sim_pipelines.jacobi, self.pressure.back(), [self.pressure.front(), &self.divergence, &gpu.dummy_view], u);
             self.pressure.flip();
         }
-        run_pass(gpu, &mut encoder, &self.uniforms, &mut cursor, &gpu.sim_pipelines.gradient, self.vel.back(), [self.vel.front(), self.pressure.front()], u);
+        run_pass(gpu, &mut encoder, &self.uniforms, &mut cursor, &gpu.sim_pipelines.gradient, self.vel.back(), [self.vel.front(), self.pressure.front(), &gpu.dummy_view], u);
         self.vel.flip();
         let u_vel = SimU { dissipation: VELOCITY_DISSIPATION, ..u };
-        run_pass(gpu, &mut encoder, &self.uniforms, &mut cursor, &gpu.sim_pipelines.advect, self.vel.back(), [self.vel.front(), self.vel.front()], u_vel);
+        run_pass(gpu, &mut encoder, &self.uniforms, &mut cursor, &gpu.sim_pipelines.advect, self.vel.back(), [self.vel.front(), self.vel.front(), &gpu.dummy_view], u_vel);
         self.vel.flip();
         let u_off = SimU { dissipation: OFFSET_DISSIPATION, ..u };
-        run_pass(gpu, &mut encoder, &self.uniforms, &mut cursor, &gpu.sim_pipelines.advect, self.off.back(), [self.vel.front(), self.off.front()], u_off);
+        run_pass(gpu, &mut encoder, &self.uniforms, &mut cursor, &gpu.sim_pipelines.advect, self.off.back(), [self.vel.front(), self.off.front(), &gpu.dummy_view], u_off);
         self.off.flip();
-        run_pass(gpu, &mut encoder, &self.uniforms, &mut cursor, &gpu.sim_pipelines.composite, &target, [self.off.front(), &self.wallpaper], self.base_uniform(0.0));
+
+        let from_view = self.composite_from_view();
+        run_pass(gpu, &mut encoder, &self.uniforms, &mut cursor, &gpu.sim_pipelines.composite, &target, [self.off.front(), &from_view, &self.wallpaper], u);
 
         gpu.queue.submit(Some(encoder.finish()));
         gpu.queue.present(frame);
         gpu.maintain();
-        Ok(())
+        let chain = chain_start.elapsed();
+        if chain > std::time::Duration::from_millis(4) {
+            tracing::info!("sim chain slow: {:?} (passes: splats + ~28-step field chain + composite)", chain);
+        }
+        Ok(true)
     }
 
-    fn base_uniform(&self, dt: f32) -> SimU {
+    fn composite_uniform(&self, dt: f32, params: &TransitionParams, progress: f32) -> SimU {
         SimU {
             texel: [1.0 / self.sim.0 as f32, 1.0 / self.sim.1 as f32],
             resolution: self.screen,
@@ -403,7 +491,19 @@ impl SimState {
             splat_duv: [0.0, 0.0],
             splat_aspect: self.screen[0] / self.screen[1],
             splat_radius: SPLAT_RADIUS,
-            pad: [0.0, 0.0],
+            progress,
+            effect: SimState::effect_id(params.tran_type),
+            has_from: u32::from(self.from.is_some()),
+            origin: params.origin,
+            angle: params.angle,
+        }
+    }
+
+    fn effect_id(tran_type: TransitionType) -> u32 {
+        match tran_type {
+            TransitionType::None => 0,
+            TransitionType::Circle => 1,
+            TransitionType::Wipe => 2,
         }
     }
 }

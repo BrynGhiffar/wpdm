@@ -6,24 +6,35 @@
 // as it dissipates.
 
 struct SimU {
+	// All vec2 members first: WGSL gives vec2 alignment 8 while Rust's
+	// [f32;2] is 4 — front-loading them keeps the two layouts byte-equal
+	// with zero implicit padding, at 80 bytes exactly.
 	texel: vec2<f32>,       // field texel size — sim texel for sim passes
 	resolution: vec2<f32>,  // monitor logical size
-	dt: f32,                // frame delta, clamped ≤ 1/60
+	splat_pos: vec2<f32>,   // splat center, uv
+	splat_duv: vec2<f32>,   // splat delta (velocity force / offset inject)
+	origin: vec2<f32>,      // mask origin, screen pixels (y-down)
+	dt: f32,                // frame delta (smoothstay, clamp)
 	dissipation: f32,
 	curl: f32,
 	pressure: f32,          // pressure warm-start factor
-	splat_pos: vec2<f32>,   // splat center, uv
-	splat_duv: vec2<f32>,   // splat delta (velocity force / offset inject)
 	splat_aspect: f32,      // resolution.x / resolution.y
 	splat_radius: f32,
-	pad: vec2<f32>
+	progress: f32,          // 0..1; settled/pure-sim frames pass 1.0
+	angle: f32,             // mask angle, degrees
+	effect: u32,            // 0 none | 1 circle | 2 wipe
+	has_from: u32           // 0 → to alone through the offset field
+	// NOTE: no trailing pad — ending on a 4-aligned scalar keeps the
+	// WGSL size (round-up-to-8) and the Rust size equal at 80 B.
 }
 
 @group(0) @binding(0) var<uniform> u: SimU;
 @group(0) @binding(1) var samp: sampler;
-// tex0 is the primary source; tex1 the secondary (or the dummy when unused).
+// tex0 is the primary source (offset field for composites); tex1/tex2 the
+// secondary sources (from/to wallpapers — or the dummy when unused).
 @group(0) @binding(2) var tex0: texture_2d<f32>;
 @group(0) @binding(3) var tex1: texture_2d<f32>;
+@group(0) @binding(4) var tex2: texture_2d<f32>;
 
 struct VertexOutput {
 	@builtin(position) pos: vec4<f32>,
@@ -154,12 +165,41 @@ fn fs_splat(in: VertexOutput) -> @location(0) vec4<f32> {
 	return vec4<f32>(prev.xy + splat, prev.z, 1.0);
 }
 
-// ─── composite: wallpaper resampled through the offset field ───────────────
+// ─── composite: wallpapers sampled through the offset field; the tier-A
+// composite doubles as the transition blend (both sides through the SAME
+// offset field, mask blended in screen space) ──────────────────────────────
 @fragment
 fn fs_composite(in: VertexOutput) -> @location(0) vec4<f32> {
 	let off = textureSample(tex0, samp, in.uv).xy;
-	let wallpaper_uv = cover_uv(in.uv, tex1);
-	return textureSample(tex1, samp, wallpaper_uv + off);
+	let to_color = textureSample(tex2, samp, cover_uv(in.uv, tex2) + off);
+	if (u.has_from == 0u || u.progress >= 1.0) {
+		return to_color;
+	}
+	let from_color = textureSample(tex1, samp, cover_uv(in.uv, tex1) + off);
+
+	var mask = 0.0; // 1 → to (revealed), 0 → from
+	if (u.effect == 1u) {
+		let max_radius = max(
+			max(
+				distance(vec2<f32>(0.0, 0.0), u.origin),
+				distance(vec2<f32>(u.resolution.x, 0.0), u.origin)
+			),
+			max(
+				distance(vec2<f32>(0.0, u.resolution.y), u.origin),
+				distance(u.resolution, u.origin)
+			)
+		);
+		let radius = clamp(u.progress, 0.0, 1.0) * max_radius;
+		mask = select(0.0, 1.0, distance(in.pos.xy, u.origin) <= radius);
+	} else {
+		let radians = u.angle * 3.14159265 / 180.0;
+		let ca = cos(radians);
+		let sa = sin(radians);
+		let max_projected = u.resolution.x * ca + u.resolution.y * sa;
+		let projected = (in.pos.x * ca + in.pos.y * sa) / max_projected;
+		mask = select(0.0, 1.0, projected <= clamp(u.progress, 0.0, 1.0));
+	}
+	return mix(from_color, to_color, mask);
 }
 
 /// Map a screen uv in [0,1] into the center crop window of `tex` such that

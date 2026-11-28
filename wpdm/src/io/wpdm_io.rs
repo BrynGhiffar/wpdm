@@ -56,7 +56,7 @@ impl WpdmIo {
         self.layer_evq.dispatch_pending(&mut self.layer_io)?;
 
         if let Some(guard) = self.layer_evq.prepare_read() {
-            // tracing::info!("Polling...");
+            tracing::info!("Polling...");
             loop {
                 match self.poll.poll(&mut self.events, None) {
                     Ok(()) => break,
@@ -67,7 +67,7 @@ impl WpdmIo {
                     Err(e) => return Err(e.into())
                 }
             }
-            // tracing::info!("Received some events...");
+            tracing::info!("Received some events...");
 
             if self.events.iter().any(|e| e.token() == LAYER_TOKEN) {
                 match guard.read() {
@@ -99,6 +99,7 @@ impl WpdmIo {
     pub fn send(&mut self, req: WpdmIoRequest) -> anyhow::Result<()> {
         match req {
             WpdmIoRequest::StartTransition(req) => self.layer_io.start_transition(req)?,
+            WpdmIoRequest::SimFrame { oi } => self.layer_io.sim_frame(oi)?,
             WpdmIoRequest::Render(req) =>  self.layer_io.render(req)?,
             WpdmIoRequest::CliMonitorQuery => self.listener.send(
                 CliResponse::Monitors(self.layer_io.monitor_query())

@@ -9,9 +9,11 @@ wayland-client = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 wpdm-common = { workspace = true }
+wpdm-macros = { workspace = true }
 anyhow = { workspace = true }
 mio = { workspace = true }
 image = { workspace = true }
+fast_image_resize = { workspace = true }
 rand = { workspace = true }
 wgpu = { workspace = true }
 pollster = { workspace = true }

@@ -32,21 +32,34 @@ pub struct WpdmIoRenderEvent {
 #[derive(Debug)]
 pub enum WpdmIoRequest {
     StartTransition(StartTransitionReq),
+    /// A frame with no transition running: for fluid-sim outputs this
+    /// carries the frame (splats, field advection, composite); other
+    /// renderers no-op it.
+    SimFrame { oi: WpdmOutputInfo },
     Render(WpdmIoRenderRequest),
     CliMonitorQuery
 }
 
+/// One output's transition pieces inside a batched request.
 #[derive(Debug)]
-pub struct StartTransitionReq {
+pub struct MonitorTransition {
     pub oi: WpdmOutputInfo,
     /// Source image path for the previous wallpaper; the static render
     /// path uses it for animated transitions, the fluid sim ignores it.
     pub from: Option<PathBuf>,
+    pub anim: TransitionParams
+}
+
+/// A wallpaper change, batched across every target output so the from/to
+/// decodes happen once for the whole batch (the decodes run in parallel).
+#[derive(Debug)]
+pub struct StartTransitionReq {
+    pub monitors: Vec<MonitorTransition>,
     /// Source image path for the new wallpaper (decode target).
     pub to: PathBuf,
-    pub anim: TransitionParams,
-    /// Fluid-sim mode for this change: the sim replaces the static
-    /// renderer per output until a non-sim command arrives.
+    /// Fluid-sim mode for this change: the global persisted mode decides
+    /// the sim's presence; this field carries it so the renderer branches
+    /// without re-reading disk.
     pub sim: bool
 }
 

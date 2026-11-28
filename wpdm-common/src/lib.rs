@@ -29,10 +29,6 @@ pub struct WallpaperCmd {
     pub tran_type: TransitionType,
     pub tran_origin: TransitionOrigin,
     pub angle: f32,
-    /// Fluid-sim mode for this command. Daemon and cli version together
-    /// (postcard is positional; there is no cross-version wire compat).
-    #[serde(default)]
-    pub sim: bool,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Debug)]
@@ -51,6 +47,10 @@ pub struct WpdmMonitors {
 pub enum CliRequest {
     WallpaperCmd(WallpaperCmd),
     MonitorQuery,
+    /// Global fluid-sim mode: on toggles the sim on for every output
+    /// (bootstraped from each monitor's persisted wallpaper), off tears
+    /// it down and re-presents the static composite.
+    SimMode(bool)
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Debug)]
