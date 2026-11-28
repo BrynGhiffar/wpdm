@@ -698,7 +698,7 @@ impl Writer {
         self.u32(len);
         self.buf.extend_from_slice(s.as_bytes());
         self.buf.push(0);
-        while self.buf.len() % 4 != 0 {
+        while !self.buf.len().is_multiple_of(4) {
             self.buf.push(0);
         }
     }

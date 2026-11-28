@@ -350,10 +350,8 @@ impl WaylandIo {
             }
             WaylandEvent::XdgName { output, name } => {
                 if let Some(&wl) = self.xdg_to_output.get(&output) {
-                    if let Some(acc) = self.accumulators.get_mut(&wl) {
-                        if acc.version < 4 {
-                            acc.name = Some(name);
-                        }
+                    if let Some(acc) = self.accumulators.get_mut(&wl) && acc.version < 4 {
+                        acc.name = Some(name);
                     }
                     self.try_complete_output(wl);
                 }
@@ -434,20 +432,18 @@ impl WaylandIo {
 
             // presentation
             WaylandEvent::FrameDone { callback } => {
-                if let Some(idx) = self.frame_callbacks.remove(&callback) {
-                    if idx < self.outputs.len() {
-                        self.io_queue
-                            .push_back(WpdmIoEvent::Render(WpdmIoRenderEvent { oi: self.oi_of(idx) }));
-                    }
+                if let Some(idx) = self.frame_callbacks.remove(&callback) && idx < self.outputs.len() {
+                    self.io_queue
+                        .push_back(WpdmIoEvent::Render(WpdmIoRenderEvent { oi: self.oi_of(idx) }));
                 }
             }
             WaylandEvent::BufferRelease { buffer } => {
                 if let Some((out, slot)) = self.buffer_slots.get(&buffer) {
                     let (out, slot) = (*out, *slot);
-                    if let Some(o) = self.outputs.get_mut(out) {
-                        if let Some(s) = o.slots.get_mut(slot) {
-                            s.free = true;
-                        }
+                    if let Some(o) = self.outputs.get_mut(out)
+                        && let Some(s) = o.slots.get_mut(slot)
+                    {
+                        s.free = true;
                     }
                     // A skipped frame (every slot was held) arms no
                     // callback; while an animation still needs frames,
@@ -757,10 +753,8 @@ impl WaylandIo {
                 tracing::error!("Cannot start transition: output {} not found", oi.name);
                 continue;
             };
-            if let Some(path) = from.as_deref() {
-                if !from_by_path.contains_key(path) {
-                    continue;
-                }
+            if let Some(path) = from.as_deref() && !from_by_path.contains_key(path){
+                continue;
             }
             if !self.outputs[idx].configured {
                 tracing::error!("Cannot start transition on unconfigured output {}", oi.name);

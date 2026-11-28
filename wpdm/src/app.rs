@@ -10,8 +10,6 @@ use crate::{
     transitions::manager::{Transition, TransitionManager}
 };
 
-const FRAME_INTERVAL: std::time::Duration = std::time::Duration::from_nanos(16_666_667); // 60fps
-
 pub struct WpdmApp {
     io: WpdmIo,
     trm: TransitionManager,
