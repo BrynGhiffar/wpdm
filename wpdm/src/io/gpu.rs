@@ -1,6 +1,6 @@
 use std::{num::NonZero, sync::Arc};
 
-use wgpu::{Adapter, BindGroupLayout, Device, Instance, InstanceFlags, MemoryBudgetThresholds, Queue, RenderPipeline, Sampler, Surface, TextureView};
+use wgpu::{Adapter, BindGroupLayout, Device, Instance, InstanceFlags, MemoryBudgetThresholds, Queue, RenderPipeline, Sampler, TextureView};
 use wpdm_common::TransitionType;
 
 use crate::{decode::DecodedWallpaper, io::event::TransitionParams};
@@ -62,6 +62,14 @@ impl GpuContext {
         let info = adapter.get_info();
         tracing::info!("Using GPU adapter: {} ({:?}, driver: {})", info.name, info.device_type, info.driver);
 
+        // The no-WSI presentation path: GBM-allocated dmabufs imported as
+        // render targets (wl_buffers on our own socket) require the
+        // Vulkan external-memory dmabuf extension.
+        anyhow::ensure!(
+            adapter.features().contains(wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF),
+            "adapter lacks VULKAN_EXTERNAL_MEMORY_DMA_BUF; the dmabuf presentation path cannot work here"
+        );
+
         // PROBE (fluid sim, phase 0): the sim fields live on rgba16float
         // render targets sampled with linear filtering — both must be
         // available, so the failure is loud at startup instead of sim time.
@@ -75,6 +83,8 @@ impl GpuContext {
 
         let (device, queue) = pollster::block_on(
             adapter.request_device(&wgpu::DeviceDescriptor {
+                // dmabuf import for the presentation slots (no-WSI path).
+                required_features: wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF,
                 // Bandwidth-frugal allocator policy: free retained blocks
                 // (e.g. staging buffers after uploads) instead of caching.
                 memory_hints: wgpu::MemoryHints::MemoryUsage,
@@ -475,33 +485,67 @@ impl GpuContext {
         Ok(texture.create_view(&wgpu::TextureViewDescriptor::default()))
     }
 
-    /// Draw one frame of the wallpaper in `state` onto `surf` and present it.
-    /// `config` is the surface's configuration, used to recover from an
-    /// outdated surface by reconfiguring it and skipping the frame.
-    pub fn present_frame(
+    /// Import a GBM-allocated dmabuf as a wgpu render target — the
+    /// presentation slot backing store. The fd is consumed by Vulkan on
+    /// success (the compositor receives its own dup via SCM_RIGHTS on the
+    /// wire). LINEAR modifier (0): stride/offset come straight from GBM.
+    pub fn import_dmabuf_texture(
         &self,
-        surf: &Surface,
-        state: &RenderState,
-        config: &wgpu::SurfaceConfiguration,
-    ) -> anyhow::Result<()> {
-        let frame = match surf.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(frame) => frame,
-            wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
-                tracing::warn!("surface is suboptimal, consider reconfiguring");
-                frame
-            }
-            wgpu::CurrentSurfaceTexture::Outdated => {
-                surf.configure(&self.device, config);
-                tracing::warn!("surface outdated, reconfigured; skipping frame");
-                return Ok(());
-            }
-            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
-                tracing::debug!("surface busy or occluded; skipping frame");
-                return Ok(());
-            }
-            other => anyhow::bail!("get_current_texture failed: {other:?}"),
+        fd: std::os::fd::OwnedFd,
+        width: u32,
+        height: u32,
+        stride: u32,
+        offset: u32,
+    ) -> anyhow::Result<wgpu::Texture> {
+        let desc = wgpu::TextureDescriptor {
+            label: Some("present_slot"),
+            size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Bgra8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
         };
-        let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let hal_desc = wgpu::hal::TextureDescriptor {
+            label: Some("present_slot"),
+            size: desc.size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Bgra8Unorm,
+            usage: wgpu::TextureUses::COLOR_TARGET,
+            memory_flags: wgpu::hal::MemoryFlags::empty(),
+            view_formats: vec![],
+        };
+
+        let hal_texture = unsafe {
+            let hal_device = self
+                .device
+                .as_hal::<wgpu::hal::vulkan::Api>()
+                .expect("vulkan backend");
+            hal_device.texture_from_dmabuf_fd(
+                fd,
+                &hal_desc,
+                0, // DRM_FORMAT_MOD_LINEAR
+                stride as u64,
+                offset as u64,
+            )
+        }?;
+        let texture = unsafe {
+            self.device.create_texture_from_hal::<wgpu::hal::vulkan::Api>(
+                hal_texture,
+                &desc,
+                wgpu::TextureUses::COLOR_TARGET,
+            )
+        };
+        Ok(texture)
+    }
+
+    /// Draw one frame of the static transition render into `target`
+    /// (a presentation slot's view) and submit it. The caller attaches
+    /// the slot's wl_buffer and commits.
+    pub fn render_to_target(&self, target: &wgpu::TextureView, state: &RenderState) {
         let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("render_encoder"),
         });
@@ -509,7 +553,7 @@ impl GpuContext {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("render_pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
+                    view: target,
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
@@ -527,11 +571,7 @@ impl GpuContext {
             pass.draw(0..3, 0..1);
         }
         self.queue.submit(Some(encoder.finish()));
-        self.queue.present(frame);
-        // Pump wgpu's progress so completion callbacks run and dropped
-        // resources are actually freed instead of accumulating.
         self.maintain();
-        Ok(())
     }
 
     /// Pump wgpu's internal progress: run completion callbacks and free

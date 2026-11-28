@@ -6,7 +6,6 @@
 
 use std::{collections::VecDeque, num::NonZero, time::{Duration, Instant}};
 
-use wgpu::{Surface, SurfaceConfiguration};
 
 use crate::{io::event::TransitionParams, io::gpu::GpuContext};
 use wpdm_common::TransitionType;
@@ -346,8 +345,7 @@ impl SimState {
     pub fn render_sim_frame(
         &mut self,
         gpu: &GpuContext,
-        surf: &Surface,
-        config: &SurfaceConfiguration,
+        target: &wgpu::TextureView,
         params: &TransitionParams,
         progress: f32,
     ) -> anyhow::Result<bool> {
@@ -368,33 +366,7 @@ impl SimState {
 
         let settled = !transitioning && now >= self.settle_at;
 
-        // Throttle instrumentation: split the frame cost into the
-        // *acquire wait* (compositor-side buffer release, Fifo latency-1
-        // coupling) and the *chain* (encoder + GPU work). Whichever log
-        // fires names the throttle.
-        let acquire_start = Instant::now();
-        let frame = match surf.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(frame) => frame,
-            wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
-                tracing::warn!("sim surface suboptimal, consider reconfiguring");
-                frame
-            }
-            wgpu::CurrentSurfaceTexture::Outdated => {
-                surf.configure(&gpu.device, config);
-                tracing::warn!("sim surface outdated, reconfigured; skipping frame");
-                return Ok(true);
-            }
-            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
-                return Ok(true);
-            }
-            other => anyhow::bail!("sim acquire failed: {other:?}"),
-        };
-        let acquire = acquire_start.elapsed();
-        if acquire > std::time::Duration::from_millis(2) {
-            tracing::info!("sim acquire wait: {:?} (compositor buffer-release coupling)", acquire);
-        }
         let chain_start = Instant::now();
-        let target = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
         let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("sim_encoder"),
         });
@@ -415,9 +387,8 @@ impl SimState {
             self.from = None;
             let u = self.composite_uniform(0.0, params, 1.0);
             let from_view = self.composite_from_view();
-            run_pass(gpu, &mut encoder, &self.uniforms, &mut 0, &gpu.sim_pipelines.composite, &target, [self.off.front(), &from_view, &self.wallpaper], u);
+            run_pass(gpu, &mut encoder, &self.uniforms, &mut 0, &gpu.sim_pipelines.composite, target, [self.off.front(), &from_view, &self.wallpaper], u);
             gpu.queue.submit(Some(encoder.finish()));
-            gpu.queue.present(frame);
             gpu.maintain();
             self.sleeping = true;
             return Ok(false);
@@ -467,10 +438,9 @@ impl SimState {
         self.off.flip();
 
         let from_view = self.composite_from_view();
-        run_pass(gpu, &mut encoder, &self.uniforms, &mut cursor, &gpu.sim_pipelines.composite, &target, [self.off.front(), &from_view, &self.wallpaper], u);
+        run_pass(gpu, &mut encoder, &self.uniforms, &mut cursor, &gpu.sim_pipelines.composite, target, [self.off.front(), &from_view, &self.wallpaper], u);
 
         gpu.queue.submit(Some(encoder.finish()));
-        gpu.queue.present(frame);
         gpu.maintain();
         let chain = chain_start.elapsed();
         if chain > std::time::Duration::from_millis(4) {
