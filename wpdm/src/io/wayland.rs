@@ -30,8 +30,12 @@ pub const SLOTS: usize = 3;
 
 #[derive(Debug)]
 pub struct Slot {
-    /// The GBM allocation stays alive through the bo handle.
+    // RAII guards: the bo and texture are never read after import, but
+    // dropping them would free the dmabuf / Vulkan image while the
+    // compositor still holds the wl_buffer.
+    #[allow(dead_code)]
     pub bo: gbm::BufferObject<()>,
+    #[allow(dead_code)]
     pub texture: wgpu::Texture,
     pub view: wgpu::TextureView,
     pub wl_buffer: u32,
@@ -67,7 +71,7 @@ impl WpdmOutput {
 /// only refresh the record, logged, like SCTK's update path).
 struct OutputAcc {
     global_name: u32,
-    wl_output: u32,
+    // The wl_output id is the accumulator map's key.
     name: Option<String>,
     size: Option<(i32, i32)>,
     done_seen: bool,
@@ -86,6 +90,10 @@ pub struct WaylandIo {
     compositor: u32,
     layer_shell: u32,
     xdg_output_manager: u32,
+    /// The bound wl_seat id. Pointer events arrive keyed on the pointer
+    /// object; the seat id itself is only needed for future keyboard /
+    /// grab support.
+    #[allow(dead_code)]
     seat: Option<u32>,
     pointer: Option<u32>,
     dmabuf: u32,
@@ -99,6 +107,14 @@ pub struct WaylandIo {
     pointer_prev: HashMap<u32, (f64, f64)>,
     /// wl_surface id -> output index (pointer enter/leave routing)
     surface_owner: HashMap<u32, usize>,
+    /// zxdg_output id -> wl_output id: xdg events arrive on the xdg object
+    /// but accumulate per wl_output.
+    xdg_to_output: HashMap<u32, u32>,
+    /// AR24 modifiers the compositor advertises as importable (dmabuf
+    /// feedback); slot allocation intersects with this list.
+    dmabuf_modifiers: Vec<u64>,
+    /// pointer id -> output index it last entered (splat routing).
+    pointer_entered: HashMap<u32, usize>,
 }
 
 fn find_global(globals: &HashMap<u32, (String, u32)>, interface: &str) -> Option<(u32, u32)> {
@@ -134,8 +150,80 @@ impl WaylandIo {
         if version < 3 {
             anyhow::bail!("zwp_linux_dmabuf_v1 v3 required (compositor offers v{version})");
         }
-        // Bind at exactly v3: create_params/create_immed (v4 reshaped the API).
-        let dmabuf = conn.bind_global(name, "zwp_linux_dmabuf_v1", 3, ObjectKind::Dmabuf);
+        // Bind v5 when offered: the v4+ feedback protocol is the only
+        // reliable source of importable modifiers — Hyprland's Aquamarine
+        // rejects blind v3 imports carrying unadvertised modifiers, and
+        // Polaris GBM refuses linear allocations outright.
+        // create_params / add / create_immed keep their v3 shapes at v5.
+        let dmabuf = conn.bind_global(name, "zwp_linux_dmabuf_v1", version.min(5), ObjectKind::Dmabuf);
+
+        // Feedback mini-roundtrip, same pattern as the handshake: ask for
+        // the default feedback, sync, block until the sync callback
+        // returns. Done BEFORE binding seat/outputs so the blocking reads
+        // can't swallow their event streams. Collects the AR24 modifiers
+        // the compositor can actually import.
+        let mut dmabuf_modifiers: Vec<u64> = Vec::new();
+        if version >= 4 {
+            let feedback = conn.dmabuf_get_default_feedback(dmabuf);
+            let sync_cb = conn.sync();
+            conn.flush()?;
+            conn.set_blocking(true)?;
+            let mut table: Vec<u8> = Vec::new();
+            let mut indices: Vec<u16> = Vec::new();
+            let mut events = Vec::new();
+            loop {
+                events.clear();
+                conn.read_once_into(&mut events)?;
+                let synced = events.iter().any(
+                    |e| matches!(e, WaylandEvent::FrameDone { callback } if *callback == sync_cb),
+                );
+                for event in events.drain(..) {
+                    match event {
+                        WaylandEvent::FeedbackFormatTable { fd, size, .. } if fd >= 0 => {
+                            // The table is a memfd: read it out; the File
+                            // close()s the fd on drop.
+                            use std::io::{Read, Seek};
+                            use std::os::fd::FromRawFd;
+                            let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+                            // The fd shares its file offset with the
+                            // compositor's copy — it arrives at EOF after
+                            // Hyprland finished writing. Rewind first.
+                            let _ = file.seek(std::io::SeekFrom::Start(0));
+                            file.read_to_end(&mut table).ok();
+                            table.truncate(size as usize);
+                        }
+                        WaylandEvent::FeedbackTrancheFormats { indices: idxs, .. } => {
+                            indices.extend(idxs);
+                        }
+                        _ => {}
+                    }
+                }
+                if synced {
+                    break;
+                }
+            }
+            conn.set_blocking(false)?;
+            conn.feedback_destroy(feedback);
+            // Table entries: { format: u32, pad: u32, modifier: u64 }.
+            for &i in &indices {
+                let off = i as usize * 16;
+                if off + 16 <= table.len() {
+                    let format = u32::from_le_bytes(table[off..off + 4].try_into().unwrap());
+                    if format == DRM_FORMAT_ARGB8888 {
+                        let modifier =
+                            u64::from_le_bytes(table[off + 8..off + 16].try_into().unwrap());
+                        if !dmabuf_modifiers.contains(&modifier) {
+                            dmabuf_modifiers.push(modifier);
+                        }
+                    }
+                }
+            }
+            tracing::info!(
+                "dmabuf feedback: {} AR24 modifiers advertised: {:x?}",
+                dmabuf_modifiers.len(),
+                dmabuf_modifiers
+            );
+        }
 
         let seat = find_global(&conn.globals, "wl_seat").map(|(name, version)| {
             conn.bind_global(name, "wl_seat", version.min(5), ObjectKind::Seat)
@@ -144,6 +232,7 @@ impl WaylandIo {
         // Bind every advertised output immediately: the accumulator
         // completes them as their property streams land.
         let mut accumulators = HashMap::new();
+        let mut xdg_to_output = HashMap::new();
         let mut to_bind = Vec::new();
         for (gname, (iface, version)) in conn.globals.iter() {
             if iface == "wl_output" {
@@ -153,11 +242,12 @@ impl WaylandIo {
         for (gname, version) in to_bind {
             let wl_output = conn.bind_global(gname, "wl_output", version.min(4), ObjectKind::Output);
             if version >= 3 {
-                conn.get_xdg_output(xdg_output_manager, wl_output);
+                let xdg = conn.get_xdg_output(xdg_output_manager, wl_output);
+                xdg_to_output.insert(xdg, wl_output);
             }
             accumulators.insert(
                 wl_output,
-                OutputAcc { global_name: gname, wl_output, name: None, size: None, done_seen: false, version },
+                OutputAcc { global_name: gname, name: None, size: None, done_seen: false, version },
             );
         }
         conn.flush()?;
@@ -166,11 +256,9 @@ impl WaylandIo {
         let mut gbm = None;
         for i in 128..140u32 {
             let path = format!("/dev/dri/renderD{i}");
-            if let Ok(file) = std::fs::File::options().read(true).write(true).open(&path) {
-                if let Ok(dev) = gbm::Device::new(file) {
-                    gbm = Some(dev);
-                    break;
-                }
+            if let Ok(file) = std::fs::File::options().read(true).write(true).open(&path) && let Ok(dev) = gbm::Device::new(file) {
+                gbm = Some(dev);
+                break;
             }
         }
         let gbm = gbm.ok_or_else(|| anyhow::anyhow!("no usable DRM render node for GBM"))?;
@@ -192,6 +280,9 @@ impl WaylandIo {
             buffer_slots: HashMap::new(),
             pointer_prev: HashMap::new(),
             surface_owner: HashMap::new(),
+            xdg_to_output,
+            dmabuf_modifiers,
+            pointer_entered: HashMap::new(),
         })
     }
 
@@ -215,20 +306,22 @@ impl WaylandIo {
                 anyhow::bail!("wayland protocol error on object {object_id} (code {code}): {message}");
             }
             WaylandEvent::Global { name, interface, version } => {
-                // Hot-plug: a new output appears after startup.
-                self.conn.globals.insert(name, (interface.clone(), version));
+                // The connection mirrors the registry; this is the
+                // hot-plug reaction surface only.
                 if interface == "wl_output" {
                     let wl_output =
                         self.conn.bind_global(name, "wl_output", version.min(4), ObjectKind::Output);
-                    self.conn.get_xdg_output(self.xdg_output_manager, wl_output);
+                    let xdg = self.conn.get_xdg_output(self.xdg_output_manager, wl_output);
+                    self.xdg_to_output.insert(xdg, wl_output);
                     self.accumulators.insert(
                         wl_output,
-                        OutputAcc { global_name: name, wl_output, name: None, size: None, done_seen: false, version },
+                        OutputAcc { global_name: name, name: None, size: None, done_seen: false, version },
                     );
                 }
             }
             WaylandEvent::GlobalRemove { name } => {
-                // If it was an output, tear that output down.
+                // If it was an output, tear that output down. (The
+                // connection already removed it from the registry mirror.)
                 if let Some(idx) = self
                     .outputs
                     .iter()
@@ -243,7 +336,6 @@ impl WaylandIo {
                     self.io_queue
                         .push_back(WpdmIoEvent::DestroyOutput(WpdmIoOutputEvent { oi: self.oi_of(idx) }));
                 }
-                self.conn.globals.remove(&name);
             }
 
             // accumulator events
@@ -251,49 +343,34 @@ impl WaylandIo {
                 if let Some(acc) = self.accumulators.get_mut(&output) {
                     // wl_output v4 name is authoritative; at lower versions
                     // the xdg name fills it (mirrors sctk's precedence).
-                    if acc.version >= 4 {
-                        acc.name = Some(name);
-                    } else if acc.name.is_none() {
+                    if acc.version >= 4 || acc.name.is_none() {
                         acc.name = Some(name);
                     }
                 }
             }
             WaylandEvent::XdgName { output, name } => {
-                if let Some(acc) = self.accumulators.get_mut(&output) {
-                    if acc.version < 4 {
-                        acc.name = Some(name);
+                if let Some(&wl) = self.xdg_to_output.get(&output) {
+                    if let Some(acc) = self.accumulators.get_mut(&wl) {
+                        if acc.version < 4 {
+                            acc.name = Some(name);
+                        }
                     }
+                    self.try_complete_output(wl);
                 }
             }
             WaylandEvent::XdgLogicalSize { output, width, height } => {
-                if let Some(acc) = self.accumulators.get_mut(&output) {
-                    acc.size = Some((width, height));
+                if let Some(&wl) = self.xdg_to_output.get(&output) {
+                    if let Some(acc) = self.accumulators.get_mut(&wl) {
+                        acc.size = Some((width, height));
+                    }
+                    self.try_complete_output(wl);
                 }
             }
             WaylandEvent::OutputDone { output } => {
-                let acc = self.accumulators.get_mut(&output);
-                let Some(acc) = acc else { return Ok(()) };
-                acc.done_seen = true;
-                let ready = acc.done_seen && acc.name.is_some() && acc.size.is_some();
-                if !ready {
-                    return Ok(());
+                if let Some(acc) = self.accumulators.get_mut(&output) {
+                    acc.done_seen = true;
                 }
-                let acc = self.accumulators.remove(&output).unwrap();
-                let name = acc.name.unwrap();
-                let (w, h) = acc.size.unwrap();
-                if w <= 0 || h <= 0 {
-                    tracing::error!("output {name} reported invalid logical size {w}x{h}; skipping");
-                    return Ok(());
-                }
-                // Already known (a re-done after a late xdg update): refresh only.
-                if let Some(idx) = self.outputs.iter().position(|o| o.name == name) {
-                    let (ow, oh) = (self.outputs[idx].width, self.outputs[idx].height);
-                    if (ow, oh) != (w, h) {
-                        tracing::info!("output {name} logical size changed {ow}x{oh} -> {w}x{h} (resize handling is ledger'd)");
-                    }
-                    return Ok(());
-                }
-                self.spawn_output(name, output, w, h);
+                self.try_complete_output(output);
             }
             WaylandEvent::OutputScale { .. } => {} // ledger: scale ignored (parity)
 
@@ -305,10 +382,13 @@ impl WaylandIo {
             }
             WaylandEvent::PointerEnter { pointer, surface, sx, sy, .. } => {
                 self.pointer_prev.insert(pointer, (sx, sy));
-                let _ = surface;
+                if let Some(&idx) = self.surface_owner.get(&surface) {
+                    self.pointer_entered.insert(pointer, idx);
+                }
             }
             WaylandEvent::PointerLeave { pointer, .. } => {
                 self.pointer_prev.remove(&pointer);
+                self.pointer_entered.remove(&pointer);
             }
             WaylandEvent::PointerMotion { pointer, sx, sy, .. } => {
                 let prev = self.pointer_prev.insert(pointer, (sx, sy));
@@ -317,11 +397,9 @@ impl WaylandIo {
                 if (dx, dy) == (0.0, 0.0) {
                     return Ok(());
                 }
-                // Surface→output: motion events don't carry the surface; the
-                // last enter routed it. Find the sim for whichever output's
-                // surface the pointer last entered.
-                let idx = self.last_entered_output(pointer);
-                let Some(idx) = idx else { return Ok(()) };
+                // Motion events don't carry the surface; the last enter
+                // routed this pointer to an output.
+                let Some(idx) = self.last_entered_output(pointer) else { return Ok(()) };
                 self.feed_splat(idx, sx, sy, dx, dy);
             }
             WaylandEvent::PointerButton { .. } => {} // unused (parity)
@@ -371,33 +449,85 @@ impl WaylandIo {
                             s.free = true;
                         }
                     }
+                    // A skipped frame (every slot was held) arms no
+                    // callback; while an animation still needs frames,
+                    // releases reseed the loop.
+                    let needs_frames = self.outputs.get(out).is_some_and(|o| {
+                        o.render.is_some()
+                            || o.sim.as_ref().map(|s| s.active()).unwrap_or(false)
+                    });
+                    if needs_frames && !self.frame_callbacks.values().any(|&o| o == out) {
+                        self.io_queue
+                            .push_back(WpdmIoEvent::Render(WpdmIoRenderEvent { oi: self.oi_of(out) }));
+                    }
                 }
             }
             WaylandEvent::DeleteId { .. } => {} // bump-allocated; never reused
+            // Feedback events are consumed by the startup roundtrip in
+            // bind_core_globals; a late arrival (shouldn't happen) is
+            // harmless to ignore.
+            WaylandEvent::FeedbackFormatTable { .. }
+            | WaylandEvent::FeedbackTrancheFormats { .. }
+            | WaylandEvent::FeedbackDone { .. } => {}
         }
         Ok(())
     }
 
-    fn last_entered_output(&self, _pointer: u32) -> Option<usize> {
-        // The pointer enter routed a surface; remember it on enter instead
-        // of scanning. Simplest correct bookkeeping: the most recent enter
-        // among outputs owning a live surface.
-        self.surface_owner.values().copied().max()
+    fn last_entered_output(&self, pointer: u32) -> Option<usize> {
+        self.pointer_entered.get(&pointer).copied()
     }
 
     fn feed_splat(&mut self, idx: usize, sx: f64, sy: f64, dx: f64, dy: f64) {
         let (w, h) = (self.outputs[idx].width, self.outputs[idx].height);
-        let Some(sim) = self.outputs[idx].sim.as_mut() else { return };
-        if sim.is_sleeping() {
-            sim.wake();
-            // The callback request rides with the next commit — the splat
-            // itself wakes the loop on the next arm cycle.
-        }
         let uv = [
             (sx / w as f64).clamp(0.0, 1.0) as f32,
             (sy / h as f64).clamp(0.0, 1.0) as f32,
         ];
-        sim.push_splat(Splat { pos: uv, dxy: [dx as f32, dy as f32] });
+        let woke = {
+            let Some(sim) = self.outputs[idx].sim.as_mut() else { return };
+            let was_sleeping = sim.is_sleeping();
+            if was_sleeping {
+                sim.wake();
+            }
+            sim.push_splat(Splat { pos: uv, dxy: [dx as f32, dy as f32] });
+            was_sleeping
+        };
+        if woke {
+            // The splat rides with the next rendered frame — but a
+            // parked sim has no armed callback and would never render
+            // one. Reseed the frame loop directly.
+            let armed = self.frame_callbacks.values().any(|&o| o == idx);
+            if !armed {
+                self.io_queue
+                    .push_back(WpdmIoEvent::Render(WpdmIoRenderEvent { oi: self.oi_of(idx) }));
+            }
+        }
+    }
+
+    /// The completion gate: done_seen + name + size, robust to both event
+    /// orderings (wl_output.done before or after the xdg property burst).
+    /// Runs after every accumulator-updating event.
+    fn try_complete_output(&mut self, wl_output: u32) {
+        let Some(acc) = self.accumulators.get(&wl_output) else { return };
+        if !(acc.done_seen && acc.name.is_some() && acc.size.is_some()) {
+            return;
+        }
+        let acc = self.accumulators.remove(&wl_output).unwrap();
+        let name = acc.name.unwrap();
+        let (w, h) = acc.size.unwrap();
+        if w <= 0 || h <= 0 {
+            tracing::error!("output {name} reported invalid logical size {w}x{h}; skipping");
+            return;
+        }
+        // Already known (a re-done after a late xdg update): refresh only.
+        if let Some(idx) = self.outputs.iter().position(|o| o.name == name) {
+            let (ow, oh) = (self.outputs[idx].width, self.outputs[idx].height);
+            if (ow, oh) != (w, h) {
+                tracing::info!("output {name} logical size changed {ow}x{oh} -> {w}x{h} (resize handling is ledger'd)");
+            }
+            return;
+        }
+        self.spawn_output(name, wl_output, w, h);
     }
 
     fn spawn_output(&mut self, name: String, wl_output: u32, width: i32, height: i32) {
@@ -438,15 +568,74 @@ impl WaylandIo {
     fn build_slots(&mut self, idx: usize) -> anyhow::Result<()> {
         let (w, h) = (self.outputs[idx].width as u32, self.outputs[idx].height as u32);
         for _ in 0..SLOTS {
-            let bo = self
-                .gbm
-                .create_buffer_object::<()>(
-                    w,
-                    h,
-                    gbm::Format::Argb8888,
-                    gbm::BufferObjectFlags::SCANOUT | gbm::BufferObjectFlags::LINEAR,
-                )
-                .map_err(|e| anyhow::anyhow!("gbm allocation {w}x{h}: {e}"))?;
+            // Advertised modifiers come from dmabuf feedback. This
+            // compositor offers only INVALID (= "implicit layout is
+            // acceptable"), and amdgpu/gfx8 records no modifier
+            // metadata either way — so the one layout both
+            // sides agree on without modifier negotiation is LINEAR:
+            // allocate via the GBM LINEAR usage flag (the
+            // modifier-LIST API is unsupported on gfx8, EAGAIN),
+            // verify by stride, and declare modifier 0 honestly on
+            // the wire and in the wgpu import. Only when the
+            // compositor advertises real explicit modifiers does
+            // create-with-modifiers run.
+            let explicit_mods: Vec<u64> = self
+                .dmabuf_modifiers
+                .iter()
+                .copied()
+                .filter(|m| *m != 0x00FF_FFFF_FFFF_FFFF)
+                .collect();
+            let (bo, modifier) = if explicit_mods.is_empty() {
+                let bo = self
+                    .gbm
+                    .create_buffer_object::<()>(
+                        w,
+                        h,
+                        gbm::Format::Argb8888,
+                        gbm::BufferObjectFlags::SCANOUT | gbm::BufferObjectFlags::LINEAR,
+                    )
+                    .map_err(|e| anyhow::anyhow!("gbm linear allocation {w}x{h}: {e}"))?;
+                // gfx8 reports Invalid even for linears; the stride is
+                // the proof: linear = exactly w*4.
+                if bo.stride() != w * 4 {
+                    anyhow::bail!(
+                        "gbm ignored the LINEAR usage flag: stride {} (expected {})",
+                        bo.stride(),
+                        w * 4
+                    );
+                }
+                (bo, 0u64) // DRM_FORMAT_MOD_LINEAR
+            } else {
+                let mods: Vec<gbm::Modifier> =
+                    explicit_mods.iter().copied().map(gbm::Modifier::from).collect();
+                let bo = self
+                    .gbm
+                    .create_buffer_object_with_modifiers2::<()>(
+                        w,
+                        h,
+                        gbm::Format::Argb8888,
+                        mods.into_iter(),
+                        gbm::BufferObjectFlags::SCANOUT,
+                    )
+                    .map_err(|e| anyhow::anyhow!("gbm modifiers allocation {w}x{h}: {e}"))
+                    .or_else(|e| {
+                        tracing::warn!("gbm refused the advertised modifiers ({e}); linear fallback");
+                        self.gbm
+                            .create_buffer_object::<()>(
+                                w,
+                                h,
+                                gbm::Format::Argb8888,
+                                gbm::BufferObjectFlags::SCANOUT | gbm::BufferObjectFlags::LINEAR,
+                            )
+                            .map_err(|e| anyhow::anyhow!("gbm linear allocation {w}x{h}: {e}"))
+                    })?;
+                let modifier = u64::from(bo.modifier());
+                (bo, modifier)
+            };
+            let (mod_hi, mod_lo) = (
+                (modifier >> 32) as u32,
+                modifier as u32,
+            );
 
             // One fd for wgpu's import (consumed), one for the compositor
             // (dup'd by the sendmsg).
@@ -457,7 +646,7 @@ impl WaylandIo {
             let offset = bo.offset(0);
 
             let gpu = &self.gpu_context;
-            let texture = gpu.import_dmabuf_texture(hal_fd, w, h, stride, offset)?;
+            let texture = gpu.import_dmabuf_texture(hal_fd, w, h, stride, offset, modifier)?;
             let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
 
             let params = self.conn.dmabuf_create_params(self.dmabuf);
@@ -465,7 +654,7 @@ impl WaylandIo {
                 .fd()
                 .map_err(|e| anyhow::anyhow!("gbm fd: {e}"))?;
             self.conn
-                .params_create(params, send_fd.as_raw_fd(), 0, offset, stride, 0, 0)?;
+                .params_create(params, send_fd.as_raw_fd(), 0, offset, stride, mod_hi, mod_lo)?;
             let wl_buffer =
                 self.conn.params_create_immed(params, w, h, DRM_FORMAT_ARGB8888, 0);
             self.conn.params_destroy(params);
@@ -607,6 +796,11 @@ impl WaylandIo {
 
                 let progress = if animated_transition { 0.0 } else { 1.0 };
                 if let Some(slot_idx) = self.take_free_slot(idx) {
+                    // Seed the animation loop: the callback rides with
+                    // this presenting commit and fires once it is
+                    // displayed.
+                    let cb = self.conn.surface_frame(self.outputs[idx].wl_surface);
+                    self.frame_callbacks.insert(cb, idx);
                     let result = {
                         let gpu = &self.gpu_context;
                         let output = &mut self.outputs[idx];
@@ -649,6 +843,12 @@ impl WaylandIo {
             }
 
             if let Some(slot_idx) = self.take_free_slot(idx) {
+                if animated {
+                    // Seed the transition's frame loop; the callback
+                    // rides with this presenting commit.
+                    let cb = self.conn.surface_frame(self.outputs[idx].wl_surface);
+                    self.frame_callbacks.insert(cb, idx);
+                }
                 {
                     let gpu = &self.gpu_context;
                     let target = &self.outputs[idx].slots[slot_idx].view;
@@ -675,6 +875,10 @@ impl WaylandIo {
         if self.outputs[idx].sim.is_some() {
             // Sim frame: the full chain into the slot target.
             if let Some(slot_idx) = self.take_free_slot(idx) {
+                if keep {
+                    let cb = self.conn.surface_frame(self.outputs[idx].wl_surface);
+                    self.frame_callbacks.insert(cb, idx);
+                }
                 let result = {
                     let gpu = &self.gpu_context;
                     let output = &mut self.outputs[idx];
@@ -697,6 +901,10 @@ impl WaylandIo {
                 }
             }
             if let Some(slot_idx) = self.take_free_slot(idx) {
+                if keep {
+                    let cb = self.conn.surface_frame(self.outputs[idx].wl_surface);
+                    self.frame_callbacks.insert(cb, idx);
+                }
                 {
                     let gpu = &self.gpu_context;
                     let output = &self.outputs[idx];
@@ -710,14 +918,6 @@ impl WaylandIo {
             if progress >= 1.0 {
                 self.outputs[idx].render = None;
             }
-        }
-
-        // Arm the next callback (the commit below is what arms it).
-        if keep {
-            let wls = self.outputs[idx].wl_surface;
-            let cb = self.conn.surface_frame(wls);
-            self.frame_callbacks.insert(cb, idx);
-            self.conn.surface_commit(wls);
         }
         self.conn.flush()?;
         Ok(())
@@ -739,6 +939,10 @@ impl WaylandIo {
 
         let keep = self.outputs[idx].sim.as_ref().map(|s| s.active()).unwrap_or(false);
         if let Some(slot_idx) = self.take_free_slot(idx) {
+            if keep {
+                let cb = self.conn.surface_frame(self.outputs[idx].wl_surface);
+                self.frame_callbacks.insert(cb, idx);
+            }
             let result = {
                 let gpu = &self.gpu_context;
                 let output = &mut self.outputs[idx];
@@ -750,12 +954,6 @@ impl WaylandIo {
                 tracing::error!("sim frame on output {}: {err}", oi.name);
             }
             self.commit_slot(idx, slot_idx);
-        }
-        if keep {
-            let wls = self.outputs[idx].wl_surface;
-            let cb = self.conn.surface_frame(wls);
-            self.frame_callbacks.insert(cb, idx);
-            self.conn.surface_commit(wls);
         }
         self.conn.flush()?;
         Ok(())

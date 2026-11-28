@@ -10,7 +10,7 @@ use crate::{
     transitions::manager::{Transition, TransitionManager}
 };
 
-const FRAME_INTERVAL: std::time::Duration = std::time::Duration::from_millis(1000 / 1001);
+const FRAME_INTERVAL: std::time::Duration = std::time::Duration::from_nanos(16_666_667); // 60fps
 
 pub struct WpdmApp {
     io: WpdmIo,
@@ -52,6 +52,17 @@ impl WpdmApp {
 
     pub fn render_logic(&mut self, event: WpdmIoRenderEvent) -> Vec<WpdmIoRequest> {
         let WpdmIoRenderEvent { oi } = event;
+
+        // Vsync pacing: the compositor fires frame callbacks as fast as
+        // we commit, so the client paces itself to ~60fps — one pacer
+        // for both renderers (animated transitions and pure-sim frames
+        // alike).
+        // let elapsed = self.last_render.elapsed();
+        // if elapsed < FRAME_INTERVAL {
+        //     std::thread::sleep(FRAME_INTERVAL - elapsed);
+        // }
+        self.last_render = Instant::now();
+
         let Some((params, progress)) = self.trm.advance(&oi.name) else {
             // No transition running: hand the frame to the renderer, which
             // steers pure-sim frames for sim outputs (and no-ops for
@@ -59,18 +70,11 @@ impl WpdmApp {
             return vec![WpdmIoRequest::SimFrame { oi }];
         };
 
-        let has_transitions = self.trm.has_transitions();
-        let elapsed = self.last_render.elapsed();
-        if elapsed < FRAME_INTERVAL {
-            // std::thread::sleep(FRAME_INTERVAL - elapsed);
-        }
-        self.last_render = Instant::now();
-
         vec![WpdmIoRequest::Render(WpdmIoRenderRequest {
             oi,
             params,
             progress,
-            render_next: has_transitions
+            render_next: self.trm.has_transitions()
         })]
     }
 

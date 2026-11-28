@@ -14,7 +14,7 @@
 //! linux-dmabuf params.
 
 use std::collections::HashMap;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::mem::size_of;
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
@@ -35,6 +35,7 @@ pub enum ObjectKind {
     LayerSurface,
     Dmabuf,
     DmabufParams,
+    DmabufFeedback,
     Buffer,
 }
 
@@ -61,6 +62,11 @@ pub enum WaylandEvent {
     LayerClosed { layer_surface: u32 },
     FrameDone { callback: u32 },
     BufferRelease { buffer: u32 },
+    /// zwp_linux_dmabuf_feedback_v1 — the compositor's advertised
+    /// import table. The table fd arrives via SCM_RIGHTS.
+    FeedbackFormatTable { feedback: u32, fd: i32, size: u32 },
+    FeedbackTrancheFormats { feedback: u32, indices: Vec<u16> },
+    FeedbackDone { feedback: u32 },
     /// Server confirms an id may be reused (we bump-allocate; ignored).
     DeleteId { id: u32 },
     /// wl_display.error — the connection is dead; the caller must exit.
@@ -88,6 +94,8 @@ pub struct Connection {
     pub globals: HashMap<u32, (String, u32)>,
     /// The id of the sync callback from the startup handshake.
     sync_callback: u32,
+    /// fds received via SCM_RIGHTS, consumed in message order by decode.
+    pending_fds: Vec<i32>,
 }
 
 impl Connection {
@@ -107,6 +115,7 @@ impl Connection {
             objects: HashMap::new(),
             globals: HashMap::new(),
             sync_callback: 0,
+            pending_fds: Vec::new(),
         };
         conn.objects.insert(1, ObjectKind::Display);
 
@@ -118,12 +127,14 @@ impl Connection {
         conn.flush_blocking()?;
 
         // Block until the sync callback fires: everything before it is the
-        // initial global burst.
+        // initial global burst. The socket is still blocking here, so the
+        // handshake reads exactly once per iteration — the drain loop
+        // (which exits on WouldBlock) is for the non-blocking phase only.
         let mut events = Vec::new();
         loop {
-            conn.drain_into(&mut events)?;
-            let synced = events.iter().any(|e| matches!(e, WaylandEvent::FrameDone { callback } if *callback == sync_cb));
             events.clear();
+            conn.read_once_into(&mut events)?;
+            let synced = events.iter().any(|e| matches!(e, WaylandEvent::FrameDone { callback } if *callback == sync_cb));
             if synced {
                 break;
             }
@@ -235,24 +246,26 @@ impl Connection {
         id
     }
 
-    // zwlr_layer_surface_v1
+    // zwlr_layer_surface_v1 — opcodes from the protocol XML (request
+    // order: set_size, set_anchor, set_exclusive_zone, set_margin,
+    // set_keyboard_interactivity, get_popup, ack_configure, destroy).
     pub fn layer_set_anchor(&mut self, ls: u32, anchor: u32) {
-        self.encode_request(ls, 0, |w| w.u32(anchor));
+        self.encode_request(ls, 1, |w| w.u32(anchor));
     }
     pub fn layer_set_keyboard_interactivity(&mut self, ls: u32, mode: u32) {
-        self.encode_request(ls, 3, |w| w.u32(mode));
+        self.encode_request(ls, 4, |w| w.u32(mode));
     }
     pub fn layer_set_size(&mut self, ls: u32, width: u32, height: u32) {
-        self.encode_request(ls, 7, |w| {
+        self.encode_request(ls, 0, |w| {
             w.u32(width);
             w.u32(height);
         });
     }
     pub fn layer_ack_configure(&mut self, ls: u32, serial: u32) {
-        self.encode_request(ls, 5, |w| w.u32(serial));
+        self.encode_request(ls, 6, |w| w.u32(serial));
     }
     pub fn layer_destroy(&mut self, ls: u32) {
-        self.encode_request(ls, 6, |_| {});
+        self.encode_request(ls, 7, |_| {});
     }
 
     // wl_seat / wl_pointer
@@ -301,6 +314,47 @@ impl Connection {
         self.encode_request(surface, 0, |_| {});
     }
 
+    // zwp_linux_dmabuf_v1 v4+ — feedback for format/modifier negotiation.
+    pub fn dmabuf_get_default_feedback(&mut self, dmabuf: u32) -> u32 {
+        let id = self.alloc_id(ObjectKind::DmabufFeedback);
+        self.encode_request(dmabuf, 2, |w| w.u32(id));
+        id
+    }
+    pub fn feedback_destroy(&mut self, feedback: u32) {
+        self.encode_request(feedback, 0, |_| {});
+    }
+
+    /// wl_display.sync — the returned callback id arrives as FrameDone
+    /// once the compositor has processed everything sent so far.
+    pub fn sync(&mut self) -> u32 {
+        let id = self.alloc_id(ObjectKind::Callback);
+        self.encode_request(1, 0, |w| w.u32(id)); // wl_display.sync
+        id
+    }
+
+    /// Flip the socket between blocking and non-blocking. Startup
+    /// roundtrips (handshake, dmabuf feedback) block; the runtime loop
+    /// polls.
+    pub fn set_blocking(&mut self, blocking: bool) -> anyhow::Result<()> {
+        self.socket.set_nonblocking(!blocking)?;
+        Ok(())
+    }
+
+    /// One blocking read + decode — the handshake's read primitive, also
+    /// used by the feedback mini-roundtrip. recvmsg so SCM_RIGHTS fds
+    /// (the feedback format table) survive.
+    pub fn read_once_into(&mut self, out: &mut Vec<WaylandEvent>) -> anyhow::Result<()> {
+        let mut chunk = [0u8; 64 * 1024];
+        match self.recv_chunk(&mut chunk)? {
+            None => return Ok(()), // WouldBlock / spurious wakeup: caller retries
+            Some(n) => {
+                self.read_buf.extend_from_slice(&chunk[..n]);
+            }
+        }
+        self.decode(out)?;
+        Ok(())
+    }
+
     // zwp_linux_dmabuf_v1 (v3) — fd-passing requests.
     pub fn dmabuf_create_params(&mut self, dmabuf: u32) -> u32 {
         let id = self.alloc_id(ObjectKind::DmabufParams);
@@ -323,7 +377,11 @@ impl Connection {
     ) -> anyhow::Result<()> {
         self.flush()?;
         let mut w = Writer::default();
-        w.i32(fd as i32); // placeholder; the real fd travels in the cmsg
+        // Wire format: an fd arg contributes ZERO body bytes (it travels
+        // only in the SCM_RIGHTS cmsg). Writing a placeholder here would
+        // shift every subsequent argument — plane_idx would swallow the fd
+        // number, stride would read the plane, and the compositor would
+        // import garbage (or kill us with PLANE_IDX).
         w.u32(plane);
         w.u32(offset);
         w.u32(stride);
@@ -367,7 +425,10 @@ impl Connection {
         Ok(())
     }
 
-    /// params.create_immed — returns the new wl_buffer id.
+    /// params.create_immed — returns the new wl_buffer id. Opcode from
+    /// the linux-dmabuf-v1 XML request order: destroy=0, add=1, create=2,
+    /// create_immed=3 (opcode 2 is the event-based `create`, whose args
+    /// are identical — the classic silent mis-opcode).
     pub fn params_create_immed(
         &mut self,
         params: u32,
@@ -377,7 +438,7 @@ impl Connection {
         flags: u32,
     ) -> u32 {
         let id = self.alloc_id(ObjectKind::Buffer);
-        self.encode_request(params, 2, |w| {
+        self.encode_request(params, 3, |w| {
             w.u32(id);
             w.u32(width);
             w.u32(height);
@@ -396,22 +457,67 @@ impl Connection {
 
     // ── inbound ──────────────────────────────────────────────────────────
 
+    /// One recvmsg, capturing any SCM_RIGHTS fds into `pending_fds`.
+    /// `Ok(None)` = WouldBlock (nothing readable right now); a zero-length
+    /// read means the compositor closed the connection.
+    fn recv_chunk(&mut self, chunk: &mut [u8]) -> anyhow::Result<Option<usize>> {
+        let cmsg_space =
+            unsafe { libc::CMSG_SPACE(16 * size_of::<libc::c_int>() as u32) } as usize;
+        let mut control = vec![0u8; cmsg_space];
+        let iov = [libc::iovec {
+            iov_base: chunk.as_mut_ptr() as *mut _,
+            iov_len: chunk.len(),
+        }];
+        let mut hdr = libc::msghdr {
+            msg_name: std::ptr::null_mut(),
+            msg_namelen: 0,
+            msg_iov: iov.as_ptr() as *mut _,
+            msg_iovlen: 1,
+            msg_control: control.as_mut_ptr() as *mut _,
+            msg_controllen: cmsg_space,
+            msg_flags: 0,
+        };
+        let n = unsafe { libc::recvmsg(self.as_raw_fd(), &mut hdr, libc::MSG_CMSG_CLOEXEC) };
+        if n < 0 {
+            let e = std::io::Error::last_os_error();
+            return match e.kind() {
+                std::io::ErrorKind::WouldBlock => Ok(None),
+                std::io::ErrorKind::Interrupted => Ok(None),
+                _ => Err(e.into()),
+            };
+        }
+        if n == 0 {
+            anyhow::bail!("compositor closed the connection");
+        }
+        // collect cmsg fds in order
+        unsafe {
+            let mut cmsg = libc::CMSG_FIRSTHDR(&hdr);
+            while !cmsg.is_null() {
+                if (*cmsg).cmsg_level == libc::SOL_SOCKET
+                    && (*cmsg).cmsg_type == libc::SCM_RIGHTS
+                {
+                    let data = libc::CMSG_DATA(cmsg);
+                    let count =
+                        ((*cmsg).cmsg_len - libc::CMSG_LEN(0) as usize) / size_of::<libc::c_int>();
+                    for i in 0..count {
+                        let fd = *((data as *const libc::c_int).add(i));
+                        self.pending_fds.push(fd);
+                    }
+                }
+                cmsg = libc::CMSG_NXTHDR(&hdr, cmsg);
+            }
+        }
+        Ok(Some(n as usize))
+    }
+
     /// Read whatever is available and decode complete messages into
     /// `out`. Partial messages stay buffered. Returns the number of
     /// events decoded.
     pub fn drain_into(&mut self, out: &mut Vec<WaylandEvent>) -> anyhow::Result<usize> {
         let before = out.len();
         let mut chunk = [0u8; 64 * 1024];
-        loop {
-            match self.socket.read(&mut chunk) {
-                Ok(0) => anyhow::bail!("compositor closed the connection"),
-                Ok(n) => {
-                    self.read_buf.extend_from_slice(&chunk[..n]);
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(e.into()),
-            }
+        while let Some(n) = self.recv_chunk(&mut chunk)? {
+            self.read_buf.extend_from_slice(&chunk[..n]);
         }
         self.decode(out)?;
         Ok(out.len() - before)
@@ -430,9 +536,22 @@ impl Connection {
             if self.read_buf.len() - pos < size {
                 break; // partial message; wait for more bytes
             }
-            let body = &self.read_buf[pos + 8..pos + size];
             let kind = self.objects.get(&object).copied();
-            if let Some(event) = self.decode_event(object, kind, opcode, body) {
+            // Copy the body out so `decode_event` can take &mut self (fd
+            // queue pops for the feedback table).
+            let body = self.read_buf[pos + 8..pos + size].to_vec();
+            if let Some(event) = self.decode_event(object, kind, opcode, &body) {
+                // The registry mirror lives here: the handshake's Global
+                // burst must populate it before any caller looks.
+                match &event {
+                    WaylandEvent::Global { name, interface, version } => {
+                        self.globals.insert(*name, (interface.clone(), *version));
+                    }
+                    WaylandEvent::GlobalRemove { name } => {
+                        self.globals.remove(name);
+                    }
+                    _ => {}
+                }
                 out.push(event);
             }
             pos += size;
@@ -443,7 +562,7 @@ impl Connection {
         Ok(())
     }
 
-    fn decode_event(&self, object: u32, kind: Option<ObjectKind>, opcode: u32, body: &[u8]) -> Option<WaylandEvent> {
+    fn decode_event(&mut self, object: u32, kind: Option<ObjectKind>, opcode: u32, body: &[u8]) -> Option<WaylandEvent> {
         let mut r = Reader { buf: body, pos: 0 };
         match kind? {
             ObjectKind::Display => match opcode {
@@ -534,6 +653,27 @@ impl Connection {
                 0 => Some(WaylandEvent::BufferRelease { buffer: object }),
                 _ => None,
             },
+            ObjectKind::DmabufFeedback => match opcode {
+                1 => {
+                    // format_table(fd, size): the fd rides in the cmsg
+                    // queue. An fd arg contributes ZERO body bytes, so the
+                    // body is just the size.
+                    let size = r.u32();
+                    let fd = self.pending_fds.pop().unwrap_or(-1);
+                    Some(WaylandEvent::FeedbackFormatTable { feedback: object, fd, size })
+                }
+                5 => {
+                    // tranche_formats(indices: array of u16)
+                    let len = r.u32() as usize;
+                    let mut indices = Vec::with_capacity(len / 2);
+                    for _ in 0..len / 2 {
+                        indices.push(r.u16());
+                    }
+                    Some(WaylandEvent::FeedbackTrancheFormats { feedback: object, indices })
+                }
+                0 => Some(WaylandEvent::FeedbackDone { feedback: object }),
+                _ => None, // main_device / target_device / tranche_done / flags
+            },
             _ => None,
         }
     }
@@ -587,11 +727,16 @@ impl Reader<'_> {
     fn fixed(&mut self) -> f64 {
         self.i32() as f64 / 256.0
     }
+    fn u16(&mut self) -> u16 {
+        let v = u16::from_ne_bytes(self.buf[self.pos..self.pos + 2].try_into().unwrap());
+        self.pos += 2;
+        v
+    }
     fn string(&mut self) -> String {
         let len = self.u32() as usize; // includes NUL
         let mut s = String::from_utf8_lossy(&self.buf[self.pos..self.pos + len.saturating_sub(1)]).into_owned();
         self.pos += len;
-        while self.pos % 4 != 0 {
+        while !self.pos.is_multiple_of(4) {
             self.pos += 1;
         }
         s.truncate(s.trim_end_matches('\0').len());

@@ -42,6 +42,9 @@ pub struct SimPipelines {
 }
 
 pub struct GpuContext {
+    /// Keeps the wgpu backend (driver connection) alive for the context's
+    /// lifetime; never read directly.
+    #[allow(dead_code)]
     pub instance: Instance,
     #[allow(dead_code)]
     adapter: Adapter,
@@ -496,6 +499,7 @@ impl GpuContext {
         height: u32,
         stride: u32,
         offset: u32,
+        drm_modifier: u64,
     ) -> anyhow::Result<wgpu::Texture> {
         let desc = wgpu::TextureDescriptor {
             label: Some("present_slot"),
@@ -527,7 +531,7 @@ impl GpuContext {
             hal_device.texture_from_dmabuf_fd(
                 fd,
                 &hal_desc,
-                0, // DRM_FORMAT_MOD_LINEAR
+                drm_modifier,
                 stride as u64,
                 offset as u64,
             )
