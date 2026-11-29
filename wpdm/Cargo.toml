@@ -4,16 +4,17 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-smithay-client-toolkit = { workspace = true }
-wayland-client = { workspace = true }
+wpdm-wayland = { workspace = true }
+gbm = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 wpdm-common = { workspace = true }
+wpdm-macros = { workspace = true }
 anyhow = { workspace = true }
 mio = { workspace = true }
 image = { workspace = true }
+fast_image_resize = { workspace = true }
 rand = { workspace = true }
 wgpu = { workspace = true }
 pollster = { workspace = true }
-raw-window-handle = { workspace = true }
 bytemuck = { workspace = true }

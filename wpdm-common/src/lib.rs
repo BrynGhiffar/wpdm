@@ -47,6 +47,10 @@ pub struct WpdmMonitors {
 pub enum CliRequest {
     WallpaperCmd(WallpaperCmd),
     MonitorQuery,
+    /// Global fluid-sim mode: on toggles the sim on for every output
+    /// (bootstraped from each monitor's persisted wallpaper), off tears
+    /// it down and re-presents the static composite.
+    SimMode(bool)
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Debug)]

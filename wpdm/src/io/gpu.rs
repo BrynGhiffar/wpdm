@@ -1,9 +1,9 @@
-use std::{num::NonZero, path::Path, sync::Arc};
+use std::{num::NonZero, sync::Arc};
 
-use wgpu::{Adapter, BindGroupLayout, Device, Instance, InstanceFlags, MemoryBudgetThresholds, Queue, RenderPipeline, Sampler, Surface, TextureView};
+use wgpu::{Adapter, BindGroupLayout, Device, Instance, InstanceFlags, MemoryBudgetThresholds, Queue, RenderPipeline, Sampler, TextureView};
 use wpdm_common::TransitionType;
 
-use crate::{decode::decode_bgra, io::event::TransitionParams};
+use crate::{decode::DecodedWallpaper, io::event::TransitionParams};
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -26,15 +26,36 @@ pub struct RenderState {
     pub has_from: u32
 }
 
+/// The fluid-sim pass pipelines: one render pipeline per pass entry of
+/// `fluid.wgsl`, all sharing the sim bind group layout. The composite pass
+/// targets the surface format; every other pass targets Rgba16Float fields.
+pub struct SimPipelines {
+    pub curl: RenderPipeline,
+    pub vorticity: RenderPipeline,
+    pub divergence: RenderPipeline,
+    pub bias: RenderPipeline,
+    pub jacobi: RenderPipeline,
+    pub gradient: RenderPipeline,
+    pub advect: RenderPipeline,
+    pub splat: RenderPipeline,
+    pub composite: RenderPipeline,
+}
+
 pub struct GpuContext {
+    /// Keeps the wgpu backend (driver connection) alive for the context's
+    /// lifetime; never read directly.
+    #[allow(dead_code)]
     pub instance: Instance,
+    #[allow(dead_code)]
     adapter: Adapter,
     pub device: Device,
     pub queue: Queue,
     pub render_pipeline: RenderPipeline,
     pub bind_group_layout: BindGroupLayout,
     pub sampler: Sampler,
-    pub dummy_view: TextureView
+    pub dummy_view: TextureView,
+    pub sim_bind_group_layout: BindGroupLayout,
+    pub sim_pipelines: SimPipelines
 }
 // clippy::new_ret_no_self
 impl GpuContext {
@@ -43,8 +64,33 @@ impl GpuContext {
         let adapter = Self::new_adapter(&instance)?;
         let info = adapter.get_info();
         tracing::info!("Using GPU adapter: {} ({:?}, driver: {})", info.name, info.device_type, info.driver);
+
+        // The no-WSI presentation path: GBM-allocated dmabufs imported as
+        // render targets (wl_buffers on our own socket) require the
+        // Vulkan external-memory dmabuf extension.
+        anyhow::ensure!(
+            adapter.features().contains(wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF),
+            "adapter lacks VULKAN_EXTERNAL_MEMORY_DMA_BUF; the dmabuf presentation path cannot work here"
+        );
+
+        // PROBE (fluid sim, phase 0): the sim fields live on rgba16float
+        // render targets sampled with linear filtering — both must be
+        // available, so the failure is loud at startup instead of sim time.
+        let features = adapter.get_texture_format_features(wgpu::TextureFormat::Rgba16Float);
+        anyhow::ensure!(
+            features.allowed_usages.contains(wgpu::TextureUsages::RENDER_ATTACHMENT)
+                && features.flags.contains(wgpu::TextureFormatFeatureFlags::FILTERABLE),
+            "PROBE rgba16float: not renderable+filterable on this adapter; the fluid sim will not work here"
+        );
+        tracing::info!("PROBE rgba16float: renderable + filterable ✓");
+
         let (device, queue) = pollster::block_on(
             adapter.request_device(&wgpu::DeviceDescriptor {
+                // dmabuf import for the presentation slots (no-WSI path).
+                required_features: wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF,
+                // Bandwidth-frugal allocator policy: free retained blocks
+                // (e.g. staging buffers after uploads) instead of caching.
+                memory_hints: wgpu::MemoryHints::MemoryUsage,
                 ..Default::default()
             }))?;
         // wgpu errors are fatal by default: log them instead, so one bad
@@ -151,13 +197,135 @@ impl GpuContext {
             ..Default::default()
         });
 
+        // Fluid sim pipelines: shared bind group layout (dynamic uniform +
+        // linear sampler + two float textures), one pipeline per pass
+        // entry; the composite pass targets the surface format instead.
+        let sim_bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("sim_bind_group_layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: true,
+                        // Matches the merged SimU (80 B) — transitions
+                        // fields included.
+                        min_binding_size: Some(NonZero::new(80).unwrap()),
+                    },
+                    count: None
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false
+                    },
+                    count: None
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false
+                    },
+                    count: None
+                },
+                // Tier A: the third texture slot — the `to` wallpaper in
+                // the composite's from/to/offset blend.
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false
+                    },
+                    count: None
+                }
+            ]
+        });
+        let sim_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("sim_pipeline_layout"),
+            bind_group_layouts: &[Some(&sim_bind_group_layout)],
+            immediate_size: 0,
+        });
+        let sim_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("fluid_shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("fluid.wgsl").into())
+        });
+        let make_sim_pipeline = |name: &'static str, format: wgpu::TextureFormat, entry: &'static str| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(name),
+                layout: Some(&sim_pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &sim_shader,
+                    entry_point: Some("vs_main"),
+                    buffers: &[],
+                    compilation_options: wgpu::PipelineCompilationOptions::default()
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &sim_shader,
+                    entry_point: Some(entry),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        blend: Some(wgpu::BlendState::REPLACE),
+                        write_mask: wgpu::ColorWrites::ALL
+                    })],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    strip_index_format: None,
+                    front_face: wgpu::FrontFace::Ccw,
+                    cull_mode: None,
+                    polygon_mode: wgpu::PolygonMode::Fill,
+                    unclipped_depth: false,
+                    conservative: false,
+                },
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState {
+                    count: 1,
+                    mask: !0,
+                    alpha_to_coverage_enabled: false
+                },
+                multiview_mask: None,
+                cache: None
+            })
+        };
+        // Target formats must match the fields each pass writes into:
+        // rgba->sub-rgba split means curl/divergence/bias/jacobi write
+        // R16Float, vorticity/gradient/advect/splat write Rg16Float, and
+        // the composite targets the surface format.
+        let sim_pipelines = SimPipelines {
+            curl: make_sim_pipeline("sim_curl", wgpu::TextureFormat::R16Float, "fs_curl"),
+            vorticity: make_sim_pipeline("sim_vorticity", wgpu::TextureFormat::Rg16Float, "fs_vorticity"),
+            divergence: make_sim_pipeline("sim_divergence", wgpu::TextureFormat::R16Float, "fs_divergence"),
+            bias: make_sim_pipeline("sim_bias", wgpu::TextureFormat::R16Float, "fs_pressure_bias"),
+            jacobi: make_sim_pipeline("sim_jacobi", wgpu::TextureFormat::R16Float, "fs_jacobi"),
+            gradient: make_sim_pipeline("sim_gradient", wgpu::TextureFormat::Rg16Float, "fs_gradient_subtract"),
+            advect: make_sim_pipeline("sim_advect", wgpu::TextureFormat::Rg16Float, "fs_advect"),
+            splat: make_sim_pipeline("sim_splat", wgpu::TextureFormat::Rg16Float, "fs_splat"),
+            composite: make_sim_pipeline("sim_composite", wgpu::TextureFormat::Bgra8Unorm, "fs_composite"),
+        };
+
         let dummy_texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("dummy_from"),
             size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Bgra8Unorm,
+            format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
@@ -178,7 +346,7 @@ impl GpuContext {
         );
         let dummy_view = dummy_texture.create_view(&wgpu::TextureViewDescriptor::default());
 
-        Ok(Self { instance, adapter, device, queue, render_pipeline, bind_group_layout, sampler, dummy_view })
+        Ok(Self { instance, adapter, device, queue, render_pipeline, bind_group_layout, sampler, dummy_view, sim_bind_group_layout, sim_pipelines })
     }
 
     fn new_instance() -> wgpu::Instance {
@@ -200,27 +368,23 @@ impl GpuContext {
         }))?)
     }
 
-    /// Build the per-monitor GPU state for a wallpaper change: decode the
-    /// from/to source images and upload them as textures (from may be None
-    /// on first render), then create the uniform buffer and bind group.
-    /// The decoded buffers are dropped on return: write_texture stages its
-    /// own copy.
+    /// Build the per-monitor GPU state for a wallpaper change: upload the
+    /// (already decoded) from/to images as textures (from may be None on
+    /// first render), then create the uniform buffer and bind group. The
+    /// decoded buffers are dropped on return: write_texture stages its own
+    /// copy.
     pub fn create_render_state(
         &self,
         width: u32,
         height: u32,
-        from: Option<&Path>,
-        to: &Path,
+        from: Option<&DecodedWallpaper>,
+        to: &DecodedWallpaper,
         params: &TransitionParams,
     ) -> anyhow::Result<RenderState> {
-        let (to_pixels, to_w, to_h) = decode_bgra(to)?;
-        let to_view = self.upload_wallpaper(&to_pixels, to_w, to_h, Some("to"))?;
+        let to_view = self.upload_wallpaper(&to.pixels, to.width, to.height, Some("to"))?;
 
         let (from_view, has_from) = match from {
-            Some(path) => {
-                let (pixels, w, h) = decode_bgra(path)?;
-                (self.upload_wallpaper(&pixels, w, h, Some("from"))?, 1)
-            }
+            Some(img) => (self.upload_wallpaper(&img.pixels, img.width, img.height, Some("from"))?, 1),
             None => (self.dummy_view.clone(), 0),
         };
 
@@ -302,7 +466,7 @@ impl GpuContext {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Bgra8Unorm,
+            format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
@@ -324,33 +488,68 @@ impl GpuContext {
         Ok(texture.create_view(&wgpu::TextureViewDescriptor::default()))
     }
 
-    /// Draw one frame of the wallpaper in `state` onto `surf` and present it.
-    /// `config` is the surface's configuration, used to recover from an
-    /// outdated surface by reconfiguring it and skipping the frame.
-    pub fn present_frame(
+    /// Import a GBM-allocated dmabuf as a wgpu render target — the
+    /// presentation slot backing store. The fd is consumed by Vulkan on
+    /// success (the compositor receives its own dup via SCM_RIGHTS on the
+    /// wire). LINEAR modifier (0): stride/offset come straight from GBM.
+    pub fn import_dmabuf_texture(
         &self,
-        surf: &Surface,
-        state: &RenderState,
-        config: &wgpu::SurfaceConfiguration,
-    ) -> anyhow::Result<()> {
-        let frame = match surf.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(frame) => frame,
-            wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
-                tracing::warn!("surface is suboptimal, consider reconfiguring");
-                frame
-            }
-            wgpu::CurrentSurfaceTexture::Outdated => {
-                surf.configure(&self.device, config);
-                tracing::warn!("surface outdated, reconfigured; skipping frame");
-                return Ok(());
-            }
-            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
-                tracing::debug!("surface busy or occluded; skipping frame");
-                return Ok(());
-            }
-            other => anyhow::bail!("get_current_texture failed: {other:?}"),
+        fd: std::os::fd::OwnedFd,
+        width: u32,
+        height: u32,
+        stride: u32,
+        offset: u32,
+        drm_modifier: u64,
+    ) -> anyhow::Result<wgpu::Texture> {
+        let desc = wgpu::TextureDescriptor {
+            label: Some("present_slot"),
+            size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Bgra8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
         };
-        let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let hal_desc = wgpu::hal::TextureDescriptor {
+            label: Some("present_slot"),
+            size: desc.size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Bgra8Unorm,
+            usage: wgpu::TextureUses::COLOR_TARGET,
+            memory_flags: wgpu::hal::MemoryFlags::empty(),
+            view_formats: vec![],
+        };
+
+        let hal_texture = unsafe {
+            let hal_device = self
+                .device
+                .as_hal::<wgpu::hal::vulkan::Api>()
+                .expect("vulkan backend");
+            hal_device.texture_from_dmabuf_fd(
+                fd,
+                &hal_desc,
+                drm_modifier,
+                stride as u64,
+                offset as u64,
+            )
+        }?;
+        let texture = unsafe {
+            self.device.create_texture_from_hal::<wgpu::hal::vulkan::Api>(
+                hal_texture,
+                &desc,
+                wgpu::TextureUses::COLOR_TARGET,
+            )
+        };
+        Ok(texture)
+    }
+
+    /// Draw one frame of the static transition render into `target`
+    /// (a presentation slot's view) and submit it. The caller attaches
+    /// the slot's wl_buffer and commits.
+    pub fn render_to_target(&self, target: &wgpu::TextureView, state: &RenderState) {
         let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("render_encoder"),
         });
@@ -358,7 +557,7 @@ impl GpuContext {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("render_pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
+                    view: target,
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
@@ -376,11 +575,7 @@ impl GpuContext {
             pass.draw(0..3, 0..1);
         }
         self.queue.submit(Some(encoder.finish()));
-        self.queue.present(frame);
-        // Pump wgpu's progress so completion callbacks run and dropped
-        // resources are actually freed instead of accumulating.
         self.maintain();
-        Ok(())
     }
 
     /// Pump wgpu's internal progress: run completion callbacks and free
