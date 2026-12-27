@@ -53,7 +53,6 @@ pub struct DecodedWallpaper {
 fn cap(img: DynamicImage) -> anyhow::Result<DynamicImage> {
     let (width, height) = (img.width(), img.height());
     let bytes = width as u64 * height as u64 * 4;
-    dbg!(width, height, bytes);
     if width <= MAX_TEXTURE_DIM && height <= MAX_TEXTURE_DIM && bytes <= MAX_TEXTURE_BYTES {
         return Ok(img);
     }

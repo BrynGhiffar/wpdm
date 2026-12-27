@@ -21,7 +21,6 @@ thiserror = "2.0"
 rand = "0.9.2"
 wgpu = { version = "30.0.1" }
 pollster = { version = "1.0" }
-raw-window-handle = { version = "0.6.2" }
 bytemuck = { version = "1", features = ["derive"] }
 
 [profile.release]

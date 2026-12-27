@@ -2591,12 +2591,10 @@ name = "wpdm-common"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "mio",
  "postcard",
  "serde",
  "serde_json",
  "thiserror",
- "tracing",
 ]
 
 [[package]]

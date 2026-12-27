@@ -1,5 +1,4 @@
-//! The glue between wpdm-wayland's socket events and the daemon's event
-//! reducer. Owns all protocol *semantics* (the accumulator's done-gating,
+//! The glue between wpdm-wayland's socket events and the daemon's event reducer. Owns all protocol *semantics* (the accumulator's done-gating,
 //! layer configure acks, pointer splats, frame-callback routing) plus the
 //! presentation buffer cycle: GBM-allocated dmabuf slots imported into
 //! wgpu as render targets, presented by attaching their wl_buffers and
@@ -564,69 +563,63 @@ impl WaylandIo {
     fn build_slots(&mut self, idx: usize) -> anyhow::Result<()> {
         let (w, h) = (self.outputs[idx].width as u32, self.outputs[idx].height as u32);
         for _ in 0..SLOTS {
-            // Advertised modifiers come from dmabuf feedback. This
-            // compositor offers only INVALID (= "implicit layout is
-            // acceptable"), and amdgpu/gfx8 records no modifier
-            // metadata either way — so the one layout both
-            // sides agree on without modifier negotiation is LINEAR:
-            // allocate via the GBM LINEAR usage flag (the
-            // modifier-LIST API is unsupported on gfx8, EAGAIN),
-            // verify by stride, and declare modifier 0 honestly on
-            // the wire and in the wgpu import. Only when the
-            // compositor advertises real explicit modifiers does
-            // create-with-modifiers run.
-            let explicit_mods: Vec<u64> = self
-                .dmabuf_modifiers
-                .iter()
-                .copied()
-                .filter(|m| *m != 0x00FF_FFFF_FFFF_FFFF)
-                .collect();
-            let (bo, modifier) = if explicit_mods.is_empty() {
-                let bo = self
-                    .gbm
-                    .create_buffer_object::<()>(
-                        w,
-                        h,
-                        gbm::Format::Argb8888,
-                        gbm::BufferObjectFlags::SCANOUT | gbm::BufferObjectFlags::LINEAR,
-                    )
-                    .map_err(|e| anyhow::anyhow!("gbm linear allocation {w}x{h}: {e}"))?;
-                // gfx8 reports Invalid even for linears; the stride is
-                // the proof: linear = exactly w*4.
-                if bo.stride() != w * 4 {
-                    anyhow::bail!(
-                        "gbm ignored the LINEAR usage flag: stride {} (expected {})",
-                        bo.stride(),
-                        w * 4
-                    );
-                }
-                (bo, 0u64) // DRM_FORMAT_MOD_LINEAR
+            // Slot allocation prefers LINEAR — the one modifier BOTH
+            // sides verifiably support here: GBM honors the LINEAR usage
+            // flag (gfx8's modifier-LIST API is unsupported, EAGAIN), and
+            // RADV imports modifier 0 through the explicit-layout path,
+            // while the AMD vendor modifiers Hyprland advertises (post
+            // 2026-12 update) allocate fine in GBM but fail RADV's
+            // dmabuf import on this gfx8 stack. LINEAR is also in the
+            // compositor's advertised table. Advertised vendor modifiers
+            // remain the fallback for hardware where GBM refuses linear
+            // and the Vulkan side can import them.
+            let bo = self
+                .gbm
+                .create_buffer_object::<()>(
+                    w,
+                    h,
+                    gbm::Format::Argb8888,
+                    gbm::BufferObjectFlags::SCANOUT | gbm::BufferObjectFlags::LINEAR,
+                )
+                .map_err(|e| anyhow::anyhow!("gbm linear allocation {w}x{h}: {e}"))
+                .and_then(|bo| {
+                    // gfx8 reports Invalid even for linears; the stride
+                    // is the proof: linear = exactly w*4.
+                    if bo.stride() != w * 4 {
+                        anyhow::bail!(
+                            "gbm ignored the LINEAR usage flag: stride {} (expected {})",
+                            bo.stride(),
+                            w * 4
+                        );
+                    }
+                    Ok(bo)
+                })
+                .or_else(|e| {
+                    tracing::warn!("gbm linear allocation failed ({e}); trying advertised modifiers");
+                    let mods: Vec<gbm::Modifier> = self
+                        .dmabuf_modifiers
+                        .iter()
+                        .copied()
+                        .filter(|m| *m != 0x00FF_FFFF_FFFF_FFFF)
+                        .map(gbm::Modifier::from)
+                        .collect();
+                    if mods.is_empty() {
+                        return Err(e);
+                    }
+                    self.gbm
+                        .create_buffer_object_with_modifiers2::<()>(
+                            w,
+                            h,
+                            gbm::Format::Argb8888,
+                            mods.into_iter(),
+                            gbm::BufferObjectFlags::SCANOUT,
+                        )
+                        .map_err(|e| anyhow::anyhow!("gbm modifiers allocation {w}x{h}: {e}"))
+                })?;
+            let modifier: u64 = if bo.stride() == w * 4 {
+                0 // DRM_FORMAT_MOD_LINEAR
             } else {
-                let mods: Vec<gbm::Modifier> =
-                    explicit_mods.iter().copied().map(gbm::Modifier::from).collect();
-                let bo = self
-                    .gbm
-                    .create_buffer_object_with_modifiers2::<()>(
-                        w,
-                        h,
-                        gbm::Format::Argb8888,
-                        mods.into_iter(),
-                        gbm::BufferObjectFlags::SCANOUT,
-                    )
-                    .map_err(|e| anyhow::anyhow!("gbm modifiers allocation {w}x{h}: {e}"))
-                    .or_else(|e| {
-                        tracing::warn!("gbm refused the advertised modifiers ({e}); linear fallback");
-                        self.gbm
-                            .create_buffer_object::<()>(
-                                w,
-                                h,
-                                gbm::Format::Argb8888,
-                                gbm::BufferObjectFlags::SCANOUT | gbm::BufferObjectFlags::LINEAR,
-                            )
-                            .map_err(|e| anyhow::anyhow!("gbm linear allocation {w}x{h}: {e}"))
-                    })?;
-                let modifier = u64::from(bo.modifier());
-                (bo, modifier)
+                u64::from(bo.modifier())
             };
             let (mod_hi, mod_lo) = (
                 (modifier >> 32) as u32,
@@ -642,7 +635,9 @@ impl WaylandIo {
             let offset = bo.offset(0);
 
             let gpu = &self.gpu_context;
-            let texture = gpu.import_dmabuf_texture(hal_fd, w, h, stride, offset, modifier)?;
+            let texture = gpu
+                .import_dmabuf_texture(hal_fd, w, h, stride, offset, modifier)
+                .map_err(|e| anyhow::anyhow!("dmabuf import w={w} h={h} stride={stride} modifier={modifier:#x}: {e}"))?;
             let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
 
             let params = self.conn.dmabuf_create_params(self.dmabuf);
